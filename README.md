@@ -21,6 +21,15 @@ naive    0.6000000000000001
 naive == rounded: False
 ```
 
+### One way to see it
+
+[`docs/demo.mp4`](docs/demo.mp4) is a 75-second terminal recording of a real
+session (every line is captured output from the commands shown): the `selftest`
+checks, parsing through the overflow midpoint, `exact 0.1`, the ULP neighbours,
+`sum 0.1 0.2 0.3`, the JSON `info` breakdown, the two non-zero error exits, and
+two keyword-filtered test runs. It is a convenience only — the README and the
+one command below are the primary way to see the project.
+
 ## What it does
 
 | Command | What it answers |
@@ -454,6 +463,9 @@ tests/
 tools/
   gen_vectors.py   development-only generator for tests/vectors/ (needs Go for the Go half)
 run_tests.py       the one-command single entry point for the whole suite
+docs/
+  demo.mp4         75-second terminal recording of a real session
+  demo-poster.png  poster frame of the recording
 PLAN.md            pre-kickoff plan (minor drift; README is authoritative)
 LICENSE            MIT
 ```
