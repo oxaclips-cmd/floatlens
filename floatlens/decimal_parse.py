@@ -79,7 +79,8 @@ def parse_bits(text: str) -> int:
             raise ParseError("empty input")
         if text.strip() == "":
             raise ParseError("whitespace-only input")
-        raise ParseError(f"not a decimal literal: {text!r}")
+        shown = text if len(text) <= 120 else f"{text[:120]}... ({len(text)} chars)"
+        raise ParseError(f"not a decimal literal: {shown!r}")
 
     sign_text, int_part, frac_part, bare_frac, exp_text = m.groups()
     sign = 1 if sign_text == "-" else 0

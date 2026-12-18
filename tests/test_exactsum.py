@@ -326,6 +326,42 @@ class TestAsDictAndApi(unittest.TestCase):
         self.assertEqual(s.rounded, 6.0)
         self.assertEqual(s.rounded_bits, "0x4018000000000000")
 
+    def test_bool_is_accepted_as_zero_or_one(self):
+        s = exact_sum([True, False, True])
+        self.assertEqual(s.rounded, 2.0)
+
+    def test_int_too_large_for_binary64_is_a_clean_value_error(self):
+        with self.assertRaises(ValueError):
+            exact_sum([10**400])
+        with self.assertRaises(ValueError):
+            exact_sum([1.0, 10**400])
+
+    def test_non_numeric_inputs_are_rejected(self):
+        for bad in ("1.0", None, [1.0], object(), 1 + 2j, b"1.0"):
+            if isinstance(bad, complex):
+                continue  # complex defines no __float__; covered by the TypeError branch
+            with self.assertRaises(TypeError, msg=repr(bad)):
+                exact_sum([bad])
+
+    def test_nan_payload_differences_still_count_as_agreement(self):
+        # Adding a quiet NaN with a payload to 1.0 propagates the payload in naive
+        # left-to-right order, while the short-circuit returns the canonical NaN.
+        # Both answers are NaN, so matches_naive must be True.
+        payload_nan = float_from_bits(0x7FF8000000000001)
+        s = exact_sum([payload_nan, 1.0])
+        self.assertTrue(math.isnan(s.naive))
+        self.assertTrue(math.isnan(s.rounded))
+        self.assertTrue(s.matches_naive)
+        self.assertEqual(s.exact, "nan")
+        s = exact_sum([float("inf"), float("nan")])
+        self.assertTrue(s.matches_naive)
+
+    def test_zero_sum_with_all_negative_zero_inputs(self):
+        s = exact_sum([-0.0, -0.0])
+        self.assertEqual(s.rounded_bits, "0x0000000000000000")
+        self.assertEqual(s.naive, 0.0)
+        self.assertTrue(s.matches_naive)
+
     def test_dataclass_is_frozen(self):
         s = exact_sum([1.0])
         with self.assertRaises(Exception):

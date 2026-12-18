@@ -437,5 +437,105 @@ class TestSelftestAndTopLevel(CliTestCase):
             json.loads(p.stdout)
 
 
+class TestStrictBitPatterns(CliTestCase):
+    """Bit-pattern arguments are strict: plain ASCII digits only, 64-bit range."""
+
+    def test_plain_hex_and_decimal_accepted(self):
+        cases = {
+            "0x3ff0000000000000": "0x3ff0000000000000",
+            "0X3FF0000000000000": "0x3ff0000000000000",
+            "4607182418800017408": "0x3ff0000000000000",
+            " 0x10 ": "0x0000000000000010",
+            "+16": "0x0000000000000010",
+            "0x0000000000000010": "0x0000000000000010",
+            "000000": "0x0000000000000000",
+        }
+        for text, expected_bits in cases.items():
+            p = run_cli("format", text, "--json")
+            self.assertEqual(p.returncode, 0, (text, p.stderr))
+            self.assertEqual(json.loads(p.stdout)["bits"], expected_bits)
+
+    def test_underscores_and_unicode_digits_rejected(self):
+        for text in ("1_0", "0x1_0", "\u0661\u0666", "\uff11\uff16", "0x\u0661\u0660"):
+            p = run_cli("format", text)
+            self.assertEqual(p.returncode, 2, text)
+            self.assertNoTraceback(p)
+            self.assertIn("not a bit pattern", p.stderr)
+            self.assertEqual(p.stdout, "")
+
+    def test_out_of_range_rejected(self):
+        for text in ("-1", "18446744073709551616", "0x10000000000000000", "0x" + "f" * 17):
+            p = run_cli("format", text)
+            self.assertEqual(p.returncode, 2, text)
+            self.assertNoTraceback(p)
+            self.assertIn("out of range", p.stderr)
+
+    def test_huge_bit_argument_is_rejected_quickly_and_compactly(self):
+        p = run_cli("format", "9" * 5000)
+
+        self.assertEqual(p.returncode, 2)
+        self.assertNoTraceback(p)
+        self.assertIn("out of range for 64 bits", p.stderr)
+        self.assertLess(len(p.stderr), 400)
+
+    def test_huge_hex_bit_argument_rejected_compactly(self):
+        p = run_cli("format", "0x" + "f" * 5000)
+        self.assertEqual(p.returncode, 2)
+        self.assertNoTraceback(p)
+        self.assertIn("out of range for 64 bits", p.stderr)
+        self.assertLess(len(p.stderr), 400)
+
+    def test_max_uint64_accepted(self):
+        p = run_cli("format", "18446744073709551615", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["bits"], "0xffffffffffffffff")
+        self.assertEqual(obj["shortest"], "nan")
+
+
+class TestCompactErrorsAndEncoding(CliTestCase):
+    def test_long_invalid_literal_error_is_shortened(self):
+        p = run_cli("parse", "1" * 500 + "x")
+        self.assertEqual(p.returncode, 2)
+        self.assertNoTraceback(p)
+        self.assertIn("not a decimal literal", p.stderr)
+        self.assertIn("(501 chars)", p.stderr)
+        self.assertLess(len(p.stderr), 400)
+
+    def test_non_ascii_literal_is_rejected_without_traceback(self):
+        p = run_cli("parse", "\u0661\u0662\u0663")
+        self.assertEqual(p.returncode, 2)
+        self.assertNoTraceback(p)
+        self.assertIn("not a decimal literal", p.stderr)
+        self.assertEqual(p.stdout, "")
+
+    def test_invalid_utf8_file_rejected_without_traceback(self):
+        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as f:
+            f.write(b"0.1\n\xff\xfe\x00bad\n")
+            path = f.name
+        try:
+            for cmd in ("parse", "sum", "format"):
+                p = run_cli(cmd, "--file", path)
+                self.assertEqual(p.returncode, 2, cmd)
+                self.assertNoTraceback(p)
+                self.assertIn("not valid UTF-8", p.stderr)
+                self.assertEqual(p.stdout, "")
+        finally:
+            os.unlink(path)
+
+    def test_nul_byte_in_file_line_rejected(self):
+        # Windows command lines cannot carry NUL, but a file can.
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="\n") as f:
+            f.write("0.5\n0.1\x00\n")
+            path = f.name
+        try:
+            p = run_cli("parse", "--file", path)
+            self.assertEqual(p.returncode, 2)
+            self.assertNoTraceback(p)
+            self.assertIn("not a decimal literal", p.stderr)
+        finally:
+            os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

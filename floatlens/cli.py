@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Iterable, Sequence
+from typing import Sequence
 
 from .bits import FloatLensError, NotFiniteError, bits_of, decode_bits, float_of, hex_float
 from .decimal_parse import ParseError, parse_bits
@@ -32,6 +32,13 @@ EXIT_NOT_FINITE = 3
 
 class UsageError(Exception):
     """Bad command-line usage (exit code 2)."""
+
+
+def _shorten(text: str, limit: int = 110) -> str:
+    """Shorten untrusted text for a diagnostic line (keeps messages readable on hostile input)."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... ({len(text)} chars)"
 
 
 class _Parser(argparse.ArgumentParser):
@@ -54,18 +61,26 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parse_bits_arg(text: str) -> int:
-    """Accept 0x-prefixed 64-bit hex or a plain decimal integer in [0, 2**64)."""
+    """Accept 0x-prefixed 64-bit hex or a plain decimal integer in [0, 2**64).
+
+    Leading/trailing whitespace and an optional sign are tolerated; underscores
+    and non-ASCII digits are rejected.  Out-of-range values are decided from the
+    digit count before any integer is built, so huge inputs are cheap.
+    """
     s = text.strip()
-    try:
-        if s.lower().startswith("0x"):
-            value = int(s, 16)
-        else:
-            value = int(s, 10)
-    except ValueError:
-        raise ParseError(f"not a bit pattern: {text!r}") from None
-    if not 0 <= value <= 0xFFFF_FFFF_FFFF_FFFF:
-        raise ParseError(f"bit pattern out of range for 64 bits: {text!r}")
-    return value
+    is_hex = s[:2].lower() == "0x"
+    body = s[2:] if is_hex else s
+    negative = body[:1] == "-"
+    digits = body[1:] if body[:1] in ("+", "-") else body
+    # Only plain ASCII digits (hex digits for 0x) are bit patterns.  int() would
+    # also accept underscores and Unicode digits, and refuses very long strings.
+    allowed = "0123456789abcdefABCDEF" if is_hex else "0123456789"
+    if not digits or any(ch not in allowed for ch in digits):
+        raise ParseError(f"not a bit pattern: {_shorten(text)!r}")
+    significant = digits.lstrip("0")
+    if negative or len(significant) > (16 if is_hex else 20) or (len(significant) == 20 and not is_hex and significant > "18446744073709551615"):
+        raise ParseError(f"bit pattern out of range for 64 bits: {_shorten(text)!r}")
+    return int(significant, 16 if is_hex else 10) if significant else 0
 
 
 def _parse_value(value: str, as_bits: bool) -> float:
@@ -128,15 +143,14 @@ def cmd_exact(args: argparse.Namespace) -> int:
         raise UsageError("exact needs at least one value")
     results = []
     for text in items:
-        try:
-            x = _parse_value(text, args.bits)
-        except ParseError:
-            raise
-        except NotFiniteError:
-            raise
+        x = _parse_value(text, args.bits)
         bits = bits_of(x)
-        sign, m, e2 = dyadic_parts(bits) if _is_finite(bits) else (0, 0, 0)
-        results.append({"input": text, "bits": f"0x{bits:016x}", "exact": exact_dyadic(sign, m, e2) if _is_finite(bits) else format_bits(bits)})
+        if _is_finite(bits):
+            sign, m, e2 = dyadic_parts(bits)
+            exact = exact_dyadic(sign, m, e2)
+        else:
+            exact = format_bits(bits)  # "inf", "-inf", "nan": there is no exact expansion
+        results.append({"input": text, "bits": f"0x{bits:016x}", "exact": exact})
     if args.json:
         print(json.dumps(results[0] if len(results) == 1 else results, sort_keys=True))
     else:
@@ -338,10 +352,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_BAD_INPUT
     except BrokenPipeError:
         return EXIT_OK
+    except UnicodeDecodeError as exc:
+        print(f"floatlens: rejected input: file is not valid UTF-8: {exc}", file=sys.stderr)
+        return EXIT_BAD_INPUT
     except Exception as exc:  # noqa: BLE001 - never leak a traceback to the user
         print(f"floatlens: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -68,6 +68,18 @@ def _naive_sum(values: Sequence[float]) -> float:
     return total
 
 
+def _coerce(value: object) -> float:
+    """Convert one input to binary64; anything that is not a real number is rejected."""
+    if isinstance(value, float):
+        return value
+    if isinstance(value, (int, bool)) or hasattr(type(value), "__float__"):
+        try:
+            return float(value)  # type: ignore[arg-type]
+        except OverflowError:
+            raise ValueError("input integer is too large to be represented as a binary64") from None
+    raise TypeError(f"exact_sum inputs must be real numbers, got {type(value).__name__}")
+
+
 def exact_sum(values: Iterable[float]) -> ExactSum:
     """Sum binary64 ``values`` exactly, then round once to nearest-even.
 
@@ -76,7 +88,7 @@ def exact_sum(values: Iterable[float]) -> ExactSum:
     decimal expansion in the result is meaningful whenever the exact sum is
     finite (even if it overflows binary64: see ``overflow``).
     """
-    vals = tuple(float(v) for v in values)
+    vals = tuple(_coerce(v) for v in values)
     inputs = tuple(_shortest(v) for v in vals)
 
     kinds = [classify_bits(bits_of(v)) for v in vals]
@@ -121,12 +133,19 @@ def _special(inputs: tuple[str, ...], vals: Sequence[float], result: float) -> E
     naive = _naive_sum(vals)
     is_nan = result != result
     exact = "nan" if is_nan else ("inf" if result > 0 else "-inf")
+    if is_nan:
+        # Any NaN payload counts as the same answer: a NaN input can propagate a
+        # different payload through left-to-right addition than through the
+        # short-circuit above, and that is not a disagreement about the value.
+        agrees = naive != naive
+    else:
+        agrees = bits_of(naive) == bits
     return ExactSum(
         inputs=inputs,
         exact=exact,
         rounded=result,
         rounded_bits=f"0x{bits:016x}",
         naive=naive,
-        matches_naive=bits_of(naive) == bits,
+        matches_naive=agrees,
         overflow=False,
     )
