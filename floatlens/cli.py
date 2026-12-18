@@ -38,6 +38,20 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         raise UsageError(message)
 
+    def _parse_optional(self, arg_string: str):
+        # argparse only recognises plain negative numbers such as -1 or -1.5 as
+        # positional values; tokens like -1e-5, -0.5e3, -inf and -nan would be
+        # mistaken for options.  Any token that is a valid floatlens literal is
+        # therefore always a positional value.
+        if arg_string.startswith("-") and len(arg_string) > 1:
+            try:
+                parse_bits(arg_string)
+            except ParseError:
+                pass
+            else:
+                return None
+        return super()._parse_optional(arg_string)
+
 
 def _parse_bits_arg(text: str) -> int:
     """Accept 0x-prefixed 64-bit hex or a plain decimal integer in [0, 2**64)."""
