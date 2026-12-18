@@ -80,6 +80,13 @@ def parse_bits(text: str) -> int:
         if text.strip() == "":
             raise ParseError("whitespace-only input")
         shown = text if len(text) <= 120 else f"{text[:120]}... ({len(text)} chars)"
+        # ``{shown!r}`` escapes non-ASCII as \x.. / \u....  A 120-char prefix can
+        # therefore grow four times; shorten the prefix so the diagnostic stays
+        # one short line whatever the input contains.
+        if len(shown) > 60:
+            prefix = shown[:60] if len(text) > 120 else shown[:20]
+            suffix = f"... ({len(text)} chars)" if len(text) > 120 else "..."
+            shown = f"{prefix}{suffix}"
         raise ParseError(f"not a decimal literal: {shown!r}")
 
     sign_text, int_part, frac_part, bare_frac, exp_text = m.groups()
