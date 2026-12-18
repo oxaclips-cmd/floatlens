@@ -24,12 +24,13 @@ import re
 from .bits import POS_INF, QNAN, SIGN_MASK, float_of
 from .rounding import round_ratio_to_bits
 
-#: Significant digits kept before the remaining digits are treated as a sticky
-#: non-zero tail.  Every binary64 rounding midpoint (an odd multiple of
-#: 2**-1075 with a multiplier below 2**53) has at most 768 significant decimal
-#: digits, so a literal with more than 800 significant digits can never sit
-#: exactly on a midpoint: truncating it to 800 digits cannot change which side
-#: of any midpoint it falls on.
+#: Significant digits kept before the remaining digits are collapsed to a
+#: sticky tail.  Every binary64 rounding midpoint (an odd multiple of a power
+#: of two, written in decimal and stripped of trailing zeros) has at most 768
+#: significant decimal digits.  A literal with more than 800 significant
+#: digits therefore cannot sit on a midpoint, and replacing its tail by a
+#: single non-zero digit in the last kept place cannot move it across a
+#: midpoint (see ``parse_bits``).
 MAX_SIGNIFICANT_DIGITS = 800
 
 # Exponents beyond this magnitude are saturated: 10**1e12 is far outside the
@@ -107,10 +108,24 @@ def parse_bits(text: str) -> int:
 
     if ndig > MAX_SIGNIFICANT_DIGITS:
         drop = ndig - MAX_SIGNIFICANT_DIGITS
-        digits = digits[:MAX_SIGNIFICANT_DIGITS]
+        kept, dropped = digits[:MAX_SIGNIFICANT_DIGITS], digits[MAX_SIGNIFICANT_DIGITS:]
+        # Value is kept.dropped * 10**(e10 - drop), i.e. kept * 10**(e10 + drop)
+        # plus a tail below 10**(e10 + drop).
         e10 += drop
-
-    mantissa = int(digits)
+        if set(dropped) != {"0"}:
+            # The tail is non-zero.  Every binary64 rounding midpoint has at
+            # most 768 significant decimal digits, so the true value cannot be
+            # a midpoint, and the only midpoints that could share the 800-digit
+            # prefix are the two endpoints of (kept, kept + 1).  Move one
+            # decimal place right and use kept.1 (801 digits), which lies
+            # strictly inside that interval on the same side of any endpoint
+            # midpoint as the true value, hence rounds identically.
+            mantissa = int(kept + "1")
+            e10 -= 1
+        else:
+            mantissa = int(kept)
+    else:
+        mantissa = int(digits)
     if e10 >= 0:
         return round_ratio_to_bits(sign, mantissa * 10 ** e10, 1)
     return round_ratio_to_bits(sign, mantissa, 10 ** (-e10))
