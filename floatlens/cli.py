@@ -278,7 +278,7 @@ def _parse_bits_arg(text: str) -> int:
 
 
 def _parse_value(value: str, as_bits: bool) -> float:
-    """Parse a value argument: 0x-prefixed 16-digit hex is a bit pattern, else a decimal literal."""
+    """Parse a value argument: a bit pattern when ``--bits``/``--as-bits`` is set, else a decimal literal."""
     if as_bits:
         return float_of(_parse_bits_arg(value))
     return float_of(parse_bits(value))

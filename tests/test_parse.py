@@ -6,7 +6,7 @@ import random
 import unittest
 from fractions import Fraction
 
-from tests.support import cpython_bits, random_bits, random_decimal_string
+from tests.support import big_int, big_str, cpython_bits, random_bits, random_decimal_string
 
 from floatlens.bits import POS_INF, QNAN, SIGN_MASK, bits_of, float_of
 from floatlens.decimal_parse import MAX_SIGNIFICANT_DIGITS, ParseError, parse, parse_bits
@@ -23,7 +23,7 @@ def exact_decimal_of_fraction(value: Fraction) -> str:
         raise ValueError("not a dyadic rational")
     shift = den.bit_length() - 1
     digits = abs(num) * 5 ** shift
-    text = f"{digits}e-{shift}"
+    text = f"{big_str(digits)}e-{shift}"
     return ("-" if num < 0 else "") + text
 
 
@@ -33,7 +33,7 @@ def perturb(text: str, delta: int) -> str:
     sign = ""
     if mantissa.startswith("-"):
         sign, mantissa = "-", mantissa[1:]
-    return f"{sign}{int(mantissa) + delta}e{exp}"
+    return f"{sign}{big_str(big_int(mantissa) + delta)}e{exp}"
 
 
 def with_nonzero_tail(text: str, zeros: int) -> str:
@@ -155,7 +155,7 @@ class TestRoundingBoundaries(unittest.TestCase):
             if k >= 0:
                 text = str(2 ** k)
             else:
-                text = f"{5 ** (-k)}e{k}"
+                text = f"{big_str(5 ** (-k))}e{k}"
             self.assertEqual(bits(text), expected, f"2**{k}")
 
     def test_overflow_boundary(self):

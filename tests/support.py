@@ -4,12 +4,31 @@ from __future__ import annotations
 import os
 import struct
 import sys
+from decimal import Decimal
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from floatlens.bits import bits_of, float_of  # noqa: E402
+
+
+def big_str(n: int) -> str:
+    """Decimal spelling of an int, whatever the interpreter's digit limit is.
+
+    CPython 3.11+ refuses ``str(n)`` when ``n`` has more than
+    ``sys.get_int_max_str_digits()`` decimal digits (4300 by default, but it
+    can be configured as low as 640).  ``Decimal`` is exempt from that limit,
+    so tests that need the spelling of a 750- or 1400-digit integer use this
+    helper instead of ``str``.  It is an independent stdlib oracle: it does
+    not call floatlens' own chunked conversion (``floatlens._digits``).
+    """
+    return str(Decimal(n))
+
+
+def big_int(text: str) -> int:
+    """Parse a string of ASCII decimal digits into an int under any digit limit."""
+    return int(Decimal(text))
 
 
 def bits_from_float(x: float) -> int:

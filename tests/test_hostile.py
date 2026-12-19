@@ -15,6 +15,10 @@ against the real CLI:
   CR/CRLF/LF files, empty and unterminated files, strict UTF-8 under any
   locale, ASCII-only diagnostics, broken stdout pipes, closed descriptors and
   missing stdio streams
+* interpreter limits (TestInterpreterLimits): the same output whatever
+  PYTHONINTMAXSTRDIGITS or -X int_max_str_digits imposes on int<->str
+  conversion (CPython 3.11+ lets it be lowered to 640), plus the chunked
+  decimal helpers against a Decimal oracle
 
 No test in this file depends on anything outside the standard library.
 """
@@ -29,7 +33,7 @@ import tempfile
 import time
 import unittest
 
-from tests.support import ROOT, cpython_bits, float_from_bits, random_bits
+from tests.support import ROOT, big_int, big_str, cpython_bits, float_from_bits, random_bits
 
 from floatlens import (
     FloatLensError,
@@ -300,7 +304,7 @@ class TestHugeInputs(unittest.TestCase):
             mid = (Fraction(x) + Fraction(up)) / 2
             num, den = mid.numerator, mid.denominator
             shift = den.bit_length() - 1
-            digits = str(num * 5**shift)
+            digits = big_str(num * 5**shift)
             e = -shift
             stretched = digits + "0" * 100_000
             text = f"{stretched}1e{e - 100_001}"
@@ -359,13 +363,13 @@ class TestAmbiguousLiterals(unittest.TestCase):
     def test_underflow_tie_exact(self):
         # 2**-1075, written exactly: the midpoint between 0 and 5e-324.
         # 2**-1075 = 5**1075 * 10**-1075; 5**1075 has 752 digits.
-        tie = f"{5 ** 1075}e-1075"
+        tie = f"{big_str(5 ** 1075)}e-1075"
         self.assertEqual(parse_bits(tie), 0)  # ties to even -> +0
         self.assertEqual(parse_bits("-" + tie), 0x8000000000000000)
-        above = f"{5 ** 1075 + 1}e-1075"
+        above = f"{big_str(5 ** 1075 + 1)}e-1075"
         self.assertEqual(parse_bits(above), 1)
         self.assertEqual(cpython_bits(above), 1)
-        self.assertEqual(parse_bits(f"{5 ** 1075 - 1}e-1075"), 0)
+        self.assertEqual(parse_bits(f"{big_str(5 ** 1075 - 1)}e-1075"), 0)
 
     def test_overflow_tie_exact(self):
         # (2**1024 - 2**970) = (2**54 - 1) * 2**970; write it in decimal exactly.
@@ -394,7 +398,7 @@ class TestAmbiguousLiterals(unittest.TestCase):
             mid = (Fraction(lower) + Fraction(upper)) / 2
             num, den = mid.numerator, mid.denominator
             shift = den.bit_length() - 1
-            text = f"{num * 5**shift}e-{shift}"
+            text = f"{big_str(num * 5**shift)}e-{shift}"
             expected = bits_of(lower) if (bits_of(lower) & 1) == 0 else bits_of(upper)
             self.assertEqual(parse_bits(text), expected, f"tie at 2**{k}")
             self.assertEqual(cpython_bits(text), expected, f"oracle tie at 2**{k}")
@@ -943,6 +947,215 @@ class TestCliStreams(unittest.TestCase):
         self.assertEqual(p.stdout, b"")
         self.assertIn(b"stdin is not available", p.stderr)
         self.assertNotIn(b"Traceback", p.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Interpreter limits: CPython's int <-> str digit limit (PYTHONINTMAXSTRDIGITS).
+# ---------------------------------------------------------------------------
+
+# A literal with 700 significant digits that is in range (its value is near 1.23),
+# a literal with 801 significant digits plus a tail (beyond the sticky cap), and
+# a 700-digit integer scaled into the subnormal range.  Each one needs more than
+# 640 decimal digits to cross between str and int, which is the smallest limit
+# CPython 3.11+ accepts.
+_LIMIT_LITERALS = [
+    "1." + "2345678901" * 70,                 # 701 significant digits, value ~1.234...
+    "-0." + "1234567890" * 80 + "1",          # 802 significant digits, value ~-0.123...
+    "0." + "0" * 320 + "1234567890" * 30,     # 300 significant digits but subnormal, ~1.2e-321
+    "9" * 700 + "e-700",                      # 700-digit integer, value 0.999...
+]
+
+
+class TestInterpreterLimits(unittest.TestCase):
+    """floatlens must behave identically under a lowered int/str digit limit.
+
+    CPython 3.11+ refuses ``str(n)`` and ``int(s)`` for integers longer than
+    ``sys.get_int_max_str_digits()`` digits (4300 by default; configurable down
+    to 640 through ``PYTHONINTMAXSTRDIGITS`` or ``-X int_max_str_digits``).
+    floatlens accepts up to 801 significant decimal digits and prints exact
+    expansions of up to ~1400 digits, so it converts in 9-digit chunks itself
+    (``floatlens/_digits.py``) instead of relying on the built-in conversions.
+    """
+
+    LIMIT = 640
+
+    def _env(self, limit: int | None) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONINTMAXSTRDIGITS", "PYTHONUTF8")}
+        env["PYTHONIOENCODING"] = "utf-8"
+        if limit is not None:
+            env["PYTHONINTMAXSTRDIGITS"] = str(limit)
+        return env
+
+    def _run(self, args: tuple[str, ...], env: dict[str, str], flags: tuple[str, ...] = (), stdin: bytes | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, *flags, "-m", "floatlens", *args],
+            cwd=ROOT,
+            input=stdin,
+            capture_output=True,
+            env=env,
+            timeout=60,
+        )
+
+    def _cases(self) -> list[tuple[tuple[str, ...], bytes | None]]:
+        cases: list[tuple[tuple[str, ...], bytes | None]] = [(("selftest",), None), (("selftest", "--json"), None)]
+        for lit in _LIMIT_LITERALS:
+            cases.append((("parse", lit), None))
+            cases.append((("parse", lit, "--json"), None))
+            cases.append((("exact", lit), None))
+            cases.append((("info", lit), None))
+        cases.append((("exact", "5e-324"), None))
+        cases.append((("exact", "5e-324", "--json"), None))
+        cases.append((("exact", "-5e-324"), None))
+        cases.append((("exact", "1.7976931348623157e308"), None))
+        cases.append((("exact", "0.1"), None))
+        cases.append((("info", "5e-324", "--json"), None))
+        cases.append((("info", "1.7976931348623157e308", "--json"), None))
+        cases.append((("sum", "1e308", "1e308", "1e308"), None))
+        cases.append((("sum", "1e308", "1e308", "1e308", "--json"), None))
+        cases.append((("sum", "0.1", "0.2"), None))
+        cases.append((("sum", "5e-324", "5e-324", "--json"), None))
+        cases.append((("sum", "--raw", "0000000000000001", "0000000000000001", "--json"), None))
+        cases.append((("format", "0x0000000000000001"), None))
+        cases.append((("bits", "0x0000000000000001", "--as-bits", "--json"), None))
+        stdin = ("\n".join(_LIMIT_LITERALS) + "\n").encode("utf-8")
+        cases.append((("parse", "-f", "-"), stdin))
+        cases.append((("exact", "-f", "-"), stdin))
+        cases.append((("sum", "-f", "-"), stdin))
+        cases.append((("parse", "-f", "-", "--json"), stdin))
+        return cases
+
+    def _assert_identical(self, baseline: tuple[dict[str, str], tuple[str, ...]], lowered: tuple[dict[str, str], tuple[str, ...]]) -> None:
+        base_env, base_flags = baseline
+        low_env, low_flags = lowered
+        # Prove the limit is really in force inside the lowered subprocess.
+        probe = subprocess.run(
+            [sys.executable, *low_flags, "-c", "import sys; print(sys.get_int_max_str_digits())"],
+            capture_output=True,
+            env=low_env,
+            timeout=60,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(probe.stdout.strip(), str(self.LIMIT).encode())
+        for args, stdin in self._cases():
+            with self.subTest(args=args[:2], literal_len=len(args[2]) if len(args) > 2 else 0):
+                a = self._run(args, base_env, base_flags, stdin)
+                b = self._run(args, low_env, low_flags, stdin)
+                assert_no_traceback(self, a)
+                assert_no_traceback(self, b)
+                self.assertEqual(a.returncode, 0, f"baseline: {args[:2]} stderr={a.stderr[:200]!r}")
+                self.assertEqual(b.returncode, 0, f"limit {self.LIMIT}: {args[:2]} stderr={b.stderr[:200]!r}")
+                self.assertEqual(b.stdout, a.stdout, f"stdout differs for {args[:2]}")
+                self.assertEqual(b.stderr, a.stderr, f"stderr differs for {args[:2]}")
+        # A file (not just stdin) goes through the same conversion path.
+        with tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False) as f:
+            f.write(("\n".join(_LIMIT_LITERALS) + "\n").encode("utf-8"))
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        for args in (("parse", "-f", path), ("exact", "-f", path, "--json")):
+            a = self._run(args, base_env, base_flags)
+            b = self._run(args, low_env, low_flags)
+            self.assertEqual(b.returncode, 0, f"file: {args[:2]} stderr={b.stderr[:200]!r}")
+            self.assertEqual(b.stdout, a.stdout, f"file stdout differs for {args[:2]}")
+            assert_no_traceback(self, b)
+
+    def test_cli_output_identical_with_lowered_digit_limit_env(self):
+        if not hasattr(sys, "get_int_max_str_digits"):
+            self.skipTest("this interpreter has no int/str digit limit (Python < 3.11)")
+        # Baseline: the variable is absent, so the interpreter default (4300) applies.
+        self._assert_identical((self._env(None), ()), (self._env(self.LIMIT), ()))
+
+    def test_cli_output_identical_with_lowered_digit_limit_x_flag(self):
+        if sys.version_info < (3, 11):
+            self.skipTest("-X int_max_str_digits exists only on Python 3.11+")
+        # Same comparison, with the limit set on the command line instead of via the environment.
+        self._assert_identical((self._env(None), ()), (self._env(None), ("-X", f"int_max_str_digits={self.LIMIT}")))
+
+    def test_library_under_lowered_limit_in_process(self):
+        if not hasattr(sys, "get_int_max_str_digits"):
+            self.skipTest("this interpreter has no int/str digit limit (Python < 3.11)")
+        code = r"""
+import sys
+from decimal import Decimal
+assert sys.get_int_max_str_digits() == 640, sys.get_int_max_str_digits()
+# The built-in conversion really is blocked at this size ...
+try:
+    str(5 ** 1074)
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected the interpreter to refuse str(5**1074)")
+# ... but the library's parse, exact and sum paths are not.
+from floatlens import parse_bits, exact_sum, exact_decimal, breakdown, format_bits, bits_of
+from floatlens.exact import dyadic_parts
+lit = "1." + "2345678901" * 70
+assert parse_bits(lit) == bits_of(float(lit)), hex(parse_bits(lit))
+lit2 = "0." + "1234567890" * 80 + "1"
+assert parse_bits(lit2) == bits_of(float(lit2)), hex(parse_bits(lit2))
+lit3 = "0." + "0" * 320 + "1234567890" * 30
+assert parse_bits(lit3) == bits_of(float(lit3)), hex(parse_bits(lit3))
+lit4 = "9" * 700 + "e-700"
+assert parse_bits(lit4) == bits_of(float(lit4)), hex(parse_bits(lit4))
+exact = exact_decimal(5e-324)
+assert len(exact) == 1076 and exact.startswith("0.") and exact.endswith("5")
+assert exact.split(".")[1].lstrip("0") == str(Decimal(5 ** 1074))
+big = exact_decimal(1.7976931348623157e308)
+assert big == str(Decimal((1 << 53) - 1 << 971)) + ".0"
+# Three times 1e308 overflows the rounded result; the exact sum is a 309-digit integer.
+s = exact_sum([1e308, 1e308, 1e308])
+assert s.rounded == float("inf") and s.overflow
+sign, m, e2 = dyadic_parts(bits_of(1e308))
+assert e2 >= 0
+assert s.exact == str(Decimal(3 * (m << e2))) + ".0", s.exact[:40]
+s2 = exact_sum([1.7976931348623157e308] * 2)
+assert s2.rounded == float("inf") and s2.overflow
+assert s2.exact == str(Decimal(2 * (((1 << 53) - 1) << 971))) + ".0"
+# Three times the smallest subnormal: 1074 decimal places, 15 * 5**1074.
+tiny = exact_sum([5e-324] * 3)
+assert tiny.rounded == 1.5e-323
+assert tiny.exact.split(".")[1].lstrip("0") == str(Decimal(3 * 5 ** 1074))
+d = breakdown(5e-324)
+assert d["exact"] == exact and format_bits(bits_of(5e-324)) == "5e-324"
+print("ok")
+"""
+        p = _run_py(code, env=self._env(self.LIMIT))
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace")[-800:])
+        self.assertEqual(p.stdout.strip(), b"ok")
+        self.assertEqual(p.stderr, b"")
+
+    def test_digits_helpers_match_decimal_oracle(self):
+        from floatlens._digits import decimal_to_int, int_to_decimal
+
+        specials = [0, 1, 9, 10, 999_999_999, 10**9, 10**9 + 1, 10**18 - 1, 10**18, 10**18 + 1, 10**9 * 10**9, 10**27, 10**27 - 1]
+        values = list(specials) + [v + 1 for v in specials] + [-(v + 7) for v in specials]
+        rng = random.Random(0xD16175)
+        for _ in range(60):
+            digits = rng.randint(1, 1500)
+            values.append(rng.randint(10 ** (digits - 1), 10**digits - 1) if digits > 1 else rng.randint(0, 9))
+            values.append(-rng.randint(0, 10**digits - 1))
+        for n in values:
+            expected = big_str(n)
+            got = int_to_decimal(n)
+            self.assertEqual(got, expected, f"int_to_decimal, bit_length {n.bit_length()}")
+            if n >= 0:
+                self.assertEqual(decimal_to_int(expected), n, f"decimal_to_int, {len(expected)} digits")
+            else:
+                # int_to_decimal keeps the sign; decimal_to_int takes unsigned digits.
+                self.assertEqual(got, "-" + expected[1:])
+                self.assertEqual(decimal_to_int(got[1:]), -n, f"decimal_to_int, {len(got)} chars")
+                self.assertEqual("-" + int_to_decimal(decimal_to_int(got[1:])), got)
+        # Leading zeros are accepted and ignored by decimal_to_int.
+        self.assertEqual(decimal_to_int("0"), 0)
+        self.assertEqual(decimal_to_int("000"), 0)
+        self.assertEqual(decimal_to_int("000000000000000000000000123"), 123)
+        self.assertEqual(decimal_to_int("000" + "1" + "0" * 1000), 10**1000)
+        # Chunk-boundary lengths: 9-digit chunks with and without a leading partial chunk.
+        for length in (1, 8, 9, 10, 17, 18, 19, 640, 801, 1400):
+            text = "9" * length
+            self.assertEqual(decimal_to_int(text), big_int(text), length)
+            self.assertEqual(int_to_decimal(big_int(text)), text, length)
+        # int_to_decimal never emits a sign for zero.
+        self.assertEqual(int_to_decimal(0), "0")
+        self.assertEqual(int_to_decimal(-0), "0")
 
 
 if __name__ == "__main__":

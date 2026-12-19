@@ -6,6 +6,7 @@ expansion is finite.  The expansion is computed with integer arithmetic only:
 """
 from __future__ import annotations
 
+from ._digits import int_to_decimal
 from .bits import (
     MANT_MASK,
     NotFiniteError,
@@ -37,9 +38,9 @@ def exact_dyadic(sign: int, m: int, e2: int) -> str:
         return "-0.0" if sign else "0.0"
     prefix = "-" if sign else ""
     if e2 >= 0:
-        return f"{prefix}{m << e2}.0"
+        return f"{prefix}{int_to_decimal(m << e2)}.0"
     places = -e2
-    digits = str(m * 5 ** places)
+    digits = int_to_decimal(m * 5 ** places)
     if len(digits) > places:
         whole, frac = digits[:-places], digits[-places:]
     else:

@@ -35,7 +35,7 @@ one command below are the primary way to see the project.
 | Command | What it answers |
 |---|---|
 | `parse` | What binary64 does this decimal literal become? Correctly rounded (nearest, ties to even), subnormals and overflow included. |
-| `format` | What is the shortest decimal that round-trips to this 64-bit pattern? (Burger–Dyvign / Dragon4.) |
+| `format` | What is the shortest decimal that round-trips to this 64-bit pattern? (Burger–Dybvig / Dragon4.) |
 | `exact` | What is the exact decimal expansion of this finite binary64? |
 | `bits` | Sign, class, biased/unbiased exponent, mantissa, hex float. |
 | `info` | All of the above in one JSON breakdown. |
@@ -176,14 +176,14 @@ error on an open file, are usage errors (exit 2), never "internal error".
 python run_tests.py
 ```
 
-This is the whole suite: 268 tests, standard-library `unittest`, deterministic
-(fixed seeds), no network, no Go, no third-party packages, about 40 seconds on
+This is the whole suite: 272 tests, standard-library `unittest`, deterministic
+(fixed seeds), no network, no Go, no third-party packages, about a minute on
 the machine above. It runs from a fresh clone and from any working directory.
 Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
 ```
-ran 268 tests in 39.5s: 268 passed, 0 failed, 0 errors, 0 skipped
+ran 272 tests in 58.4s: 272 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -334,11 +334,12 @@ the full list, or `python run_tests.py -k <word>` for one area.
 | largest subnormal / smallest normal midpoint | `test_hostile.TestAmbiguousLiterals.test_table`; `test_parse.TestOracleDifferential.test_adjacent_to_midpoints`; `test_parse.TestRoundingBoundaries.test_subnormal_grid_ties`; `test_format.TestKnownValues.test_notable_boundaries` |
 | `2^53` family | `test_parse.TestRoundingBoundaries.test_midpoint_ties_to_even_integers`; `test_format.TestNotationThresholds.test_threshold_at_sixteen`, `.test_integer_values_get_dot_zero`; `test_format.TestShortestProperty.test_all_powers_of_two_round_trip_and_match` |
 | random 64-bit round-trip `parse(format(x)) == x` | `test_format.TestShortestProperty.test_random_round_trip_own_parser`, `.test_random_matches_cpython_repr`, `.test_every_digit_count_is_minimal`, `.test_no_shorter_spelling_survives_a_truncation`; `test_hostile.TestMutationFuzz.test_formatter_round_trip_on_random_patterns`, `.test_shortest_output_has_no_avoidable_digits`; `test_bits.TestBitsOfFloatOf.test_roundtrip_for_every_random_pattern` |
+| interpreter digit limit lowered to 640 (`PYTHONINTMAXSTRDIGITS`, `-X int_max_str_digits`) | `test_hostile.TestInterpreterLimits.test_cli_output_identical_with_lowered_digit_limit_env`, `.test_cli_output_identical_with_lowered_digit_limit_x_flag`, `.test_library_under_lowered_limit_in_process`, `.test_digits_helpers_match_decimal_oracle` |
 
 ### Hostile input, by category
 
 Judges are invited to feed empty, malformed, huge and ambiguous input.
-`tests/test_hostile.py` (949 lines, 58 tests) covers all four against both the
+`tests/test_hostile.py` (1162 lines, 62 tests) covers all four against both the
 library API and the real CLI through subprocesses:
 
 - **Empty and malformed:** empty strings, whitespace-only, NUL bytes, control
@@ -365,6 +366,18 @@ library API and the real CLI through subprocesses:
   0 with no `Exception ignored`; closed stdout (0 / 0 / 0 / 2 for parse, parse
   --help, --help, no command); closed stderr and `sys.stderr = None` dropping
   the diagnostic while keeping exit 2 or 3 and never writing it to stdout.
+- **Interpreter limits on huge integers** (`TestInterpreterLimits`, 4 tests):
+  CPython 3.11+ refuses `int`/`str` conversion beyond
+  `sys.get_int_max_str_digits()` (default 4300, but `PYTHONINTMAXSTRDIGITS=640`
+  or `-X int_max_str_digits=640` lowers it to 640). floatlens accepts up to
+  801 significant digits, prints exact expansions of up to 1076 digits, and
+  its `sum` exact line can run to 1394 characters (`MAX + 5e-324`). The CLI's
+  stdout, stderr and exit code are therefore compared byte-for-byte between the
+  default interpreter and both lowered-limit spellings across 36 commands
+  (parse, exact, info, sum, format, bits, selftest, `-f -`) plus two `-f FILE`
+  runs; the library is exercised in-process under the 640 limit; and the
+  chunked decimal helpers are checked against a `Decimal` oracle from 1 to
+  1500 digits.
 
 ### Hostile-input tests: self-contained where it matters
 
@@ -392,6 +405,13 @@ macOS and Linux. They use temporary files only and leave no state behind.
 - **Performance is not the goal.** Big-integer algorithms are used throughout;
   huge literals are handled in O(len) time, but no attempt is made to match
   hardware strtod speed. The full suite takes about a minute.
+- **Lowered interpreter digit limits are handled, not tested exhaustively.**
+  The suite proves the CLI, library and test helpers are unaffected by
+  `PYTHONINTMAXSTRDIGITS=640` / `-X int_max_str_digits=640` (the lowest value
+  CPython accepts) on the listed commands and inputs, whose lengths reach the
+  product's 801-digit input cap, the 1076-character exact expansion of
+  `5e-324` and the 1394-character `sum` exact line. The unlimited setting
+  (`0`) is not separately tested.
 - **Oracle availability.** The frozen vectors were generated with CPython
   3.13.5 and Go 1.26.5. Live differential tests use whatever CPython runs the
   suite; Python's `repr` and `float` have been stable for binary64 since 3.1,
@@ -483,8 +503,9 @@ floatlens/
   bits.py          64-bit constants, struct glue, classification, hex float
   rounding.py      the one integer rounding engine (round_ratio_to_bits)
   decimal_parse.py strict grammar parser + correctly rounded parse_bits/parse
-  dragon4.py       shortest round-trip formatter (Burger–Dyvign / Dragon4)
+  dragon4.py       shortest round-trip formatter (Burger–Dybvig / Dragon4)
   exact.py         dyadic decomposition + exact decimal expansion
+  _digits.py       chunked decimal text <-> int, independent of the interpreter digit limit
   exactsum.py      exact summation of binary64 values + rounded result
   ulp.py           ordered index, next/prev, ulp, signed ulp_distance
   selftest.py      16 one-screen checks behind `python -m floatlens selftest`
@@ -516,7 +537,7 @@ LICENSE            MIT
 | Criterion | Where to look |
 |---|---|
 | Functionality (30) | Nine CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
-| Discipline Mastery (30) | Correctness defined by IEEE 754; two independent oracles; 268 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
+| Discipline Mastery (30) | Correctness defined by IEEE 754; two independent oracles; 272 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
 

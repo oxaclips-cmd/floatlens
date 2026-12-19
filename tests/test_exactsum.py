@@ -7,10 +7,17 @@ import random
 import unittest
 from fractions import Fraction
 
-from tests.support import bits_from_float, float_from_bits, random_bits
+from tests.support import big_int, bits_from_float, float_from_bits, random_bits
 
 from floatlens import ExactSum, exact_sum
 from floatlens.bits import SIGN_MASK, bits_of
+
+
+def fraction_from_exact(text: str) -> Fraction:
+    """Parse a plain exact decimal string (no exponent) into a Fraction, any length."""
+    sign = -1 if text.startswith("-") else 1
+    whole, _, frac = text.lstrip("+-").partition(".")
+    return sign * Fraction(big_int(whole + frac), 10 ** len(frac))
 
 
 class TestKnownSums(unittest.TestCase):
@@ -91,7 +98,7 @@ class TestKnownSums(unittest.TestCase):
         tiny = 5e-324
         s = exact_sum([tiny] * 3)
         self.assertEqual(s.rounded, 1.5e-323)
-        self.assertEqual(Fraction(s.exact), Fraction(3, 1 << 1074))
+        self.assertEqual(fraction_from_exact(s.exact), Fraction(3, 1 << 1074))
         s = exact_sum([tiny] * 2)
         self.assertEqual(s.rounded, 1e-323)
 
@@ -241,12 +248,9 @@ class TestExactnessAgainstFractions(unittest.TestCase):
             total = sum((Fraction(v) for v in vals), Fraction(0))
             s = exact_sum(vals)
             # exact string equals the Fraction sum exactly.
-            sign = -1 if s.exact.startswith("-") else 1
-            body = s.exact.lstrip("+-")
-            whole, _, frac = body.partition(".")
             if s.exact in ("inf", "-inf", "nan"):
                 continue
-            exact_fraction = sign * Fraction(int(whole + frac), 10 ** len(frac))
+            exact_fraction = fraction_from_exact(s.exact)
             self.assertEqual(exact_fraction, total, f"{vals} -> {s.exact}")
             # rounded is the nearest double to the Fraction sum.
             rounded = Fraction(s.rounded)

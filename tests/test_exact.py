@@ -8,7 +8,7 @@ import unittest
 from decimal import Decimal
 from fractions import Fraction
 
-from tests.support import bits_from_float, float_from_bits, random_bits
+from tests.support import big_int, big_str, bits_from_float, float_from_bits, random_bits
 
 from floatlens import breakdown, decode_bits, exact_decimal, format_bits
 from floatlens.bits import NotFiniteError, QNAN, SIGN_MASK
@@ -21,7 +21,7 @@ def fraction_from_exact(text: str) -> Fraction:
     body = text.lstrip("+-")
     whole, _, frac = body.partition(".")
     digits = whole + frac
-    return sign * Fraction(int(digits), 10 ** len(frac))
+    return sign * Fraction(big_int(digits), 10 ** len(frac))
 
 
 class TestDyadicParts(unittest.TestCase):
@@ -82,10 +82,10 @@ class TestExactDyadic(unittest.TestCase):
         # 2**-1074 == 5**1074 * 10**-1074: 1074 decimal places, 751 significant digits.
         frac = exact_decimal(5e-324).split(".")[1]
         self.assertEqual(len(frac), 1074)
-        self.assertEqual(frac.lstrip("0"), str(5 ** 1074))
+        self.assertEqual(frac.lstrip("0"), big_str(5 ** 1074))
         self.assertEqual(
             exact_decimal(1.7976931348623157e308),
-            str((1 << 53) - 1 << 971) + ".0",
+            big_str((1 << 53) - 1 << 971) + ".0",
         )
 
     def test_matches_fraction_for_random_finite_values(self):

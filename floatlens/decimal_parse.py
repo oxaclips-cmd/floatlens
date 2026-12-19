@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 
+from ._digits import decimal_to_int
 from .bits import POS_INF, QNAN, SIGN_MASK, float_of
 from .rounding import round_ratio_to_bits
 
@@ -128,12 +129,12 @@ def parse_bits(text: str) -> int:
             # decimal place right and use kept.1 (801 digits), which lies
             # strictly inside that interval on the same side of any endpoint
             # midpoint as the true value, hence rounds identically.
-            mantissa = int(kept + "1")
+            mantissa = decimal_to_int(kept + "1")
             e10 -= 1
         else:
-            mantissa = int(kept)
+            mantissa = decimal_to_int(kept)
     else:
-        mantissa = int(digits)
+        mantissa = decimal_to_int(digits)
     if e10 >= 0:
         return round_ratio_to_bits(sign, mantissa * 10 ** e10, 1)
     return round_ratio_to_bits(sign, mantissa, 10 ** (-e10))
