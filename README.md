@@ -183,14 +183,14 @@ names are matched exactly (`--jso` is not accepted as `--json`).
 python run_tests.py
 ```
 
-This is the whole suite: 282 tests, standard-library `unittest`, deterministic
+This is the whole suite: 283 tests, standard-library `unittest`, deterministic
 (fixed seeds), no network, no Go, no third-party packages, about a minute on
 the machine above. It runs from a fresh clone and from any working directory.
 Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
 ```
-ran 282 tests in 60.3s: 282 passed, 0 failed, 0 errors, 0 skipped
+ran 283 tests in 56.9s: 283 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -360,7 +360,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 | bit-pattern arguments: ASCII whitespace only, unicode whitespace rejected | `test_hostile.TestCliStreams.test_bit_pattern_arguments_accept_only_ascii_whitespace`; `test_cli.TestStrictBitPatterns.*` (6 tests) |
 | `-f` on a missing file, a directory, or unreadable | `test_hostile.TestCliStreams.test_missing_and_unreadable_files_are_usage_errors`; `test_hostile.TestHostileCli.test_file_that_is_a_directory_exits_2`, `.test_file_missing_exits_2` |
 | option names matched exactly; truncated options like `--jso`, `--as-bit`, `--ra`, `--allow` are usage errors | `test_hostile.TestHostileCli.test_truncated_options_are_usage_errors_not_abbreviations` |
-| `-f` opened lazily: a usage error never opens the file or leaks the stream | `test_hostile.TestCliStreams.test_file_option_is_never_left_open_by_a_usage_error` |
+| `-f` opened lazily: a usage error never opens the file or leaks the stream; a failing close() after a successful read is swallowed | `test_hostile.TestCliStreams.test_file_option_is_never_left_open_by_a_usage_error`, `.test_failing_close_of_the_input_file_does_not_fail_the_command` |
 | full output device (ENOSPC, EFBIG, EDQUOT) exits 1 with one `cannot write output` line | `test_hostile.TestCliStreams.test_disk_full_on_stdout_exits_1_without_losing_the_diagnostic` |
 | huge exponents, O(len) time | `test_hostile.TestHugeInputs.test_huge_exponents`; `test_parse.TestLargeAndHostileLiterals.test_huge_exponents_are_cheap_and_correct`, `.test_overlong_significant_with_huge_exponent` |
 | 10,000+ digit literal | `test_hostile.TestHugeInputs.test_massive_digit_strings`, `.test_sticky_tail_just_above_midpoint_at_100k_digits`; `test_parse.TestLargeAndHostileLiterals.test_long_literal_10000_digits`, `.test_repeating_long_literal`, `.test_digits_beyond_cap`, `.test_sticky_tail_beyond_cap_just_above_midpoint`, `.test_cap_constant`, `.test_leading_zeros_do_not_count_as_significant` |
@@ -380,7 +380,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 ### Hostile input, by category
 
 Judges are invited to feed empty, malformed, huge and ambiguous input.
-`tests/test_hostile.py` (1302 lines, 65 tests) covers all four against both the
+`tests/test_hostile.py` (1354 lines, 66 tests) covers all four against both the
 library API and the real CLI through subprocesses:
 
 - **Empty and malformed:** empty strings, whitespace-only, NUL bytes, control
@@ -399,7 +399,7 @@ library API and the real CLI through subprocesses:
   commands and options exit 2; option names are matched exactly, so a
   truncated option (`--jso`, `--as-bit`, `--ra`, …) is a usage error rather
   than a silent abbreviation of `--json`, `--as-bits`, `--raw`.
-- **Streams and descriptors** (`TestCliStreams`, 13 tests): the eight Unicode
+- **Streams and descriptors** (`TestCliStreams`, 14 tests): the eight Unicode
   separators that `str.splitlines()` honours (VT, FF, FS, GS, RS, NEL, LS, PS)
   do not split a line, in a file or on stdin, for decimals and bit patterns;
   lone CR, CRLF, LF, an unterminated last line, an empty file and blank lines;
@@ -416,7 +416,8 @@ library API and the real CLI through subprocesses:
   where a usage error after `-f FILE` (unknown option, `--jso`, `--json=maybe`,
   `--file` without its argument) exits 2 with no `ResourceWarning`, no
   `unclosed file` and no `Exception ignored`, while a repeated `-f` reads the
-  last file and closes it.
+  last file and closes it; a close() that fails after the input was read
+  (OSError or ValueError) is swallowed and the command still exits 0.
 - **Interpreter limits on huge integers** (`TestInterpreterLimits`, 4 tests):
   CPython 3.11+ refuses `int`/`str` conversion beyond
   `sys.get_int_max_str_digits()` (default 4300, but `PYTHONINTMAXSTRDIGITS=640`
@@ -599,7 +600,7 @@ LICENSE            MIT
 | Criterion | Where to look |
 |---|---|
 | Functionality (30) | Nine CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
-| Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 282 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
+| Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 283 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
 

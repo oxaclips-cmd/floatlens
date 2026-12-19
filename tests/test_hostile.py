@@ -941,6 +941,58 @@ class TestCliStreams(unittest.TestCase):
         self.assertNotIn(b"internal error", p.stderr)
         self.assertNotIn(b"ResourceWarning", p.stderr)
 
+    def test_failing_close_of_the_input_file_does_not_fail_the_command(self):
+        # The input file was read and decoded before close() is called.  If
+        # close() fails anyway (EIO on a dropped network mount, a hung-up
+        # device), the command has already done its work: the failure must be
+        # swallowed, not reported as "internal error" (exit 1) or a traceback.
+        # A failing close must also not be mistaken for a full output device.
+        path = self._file(b"0.1\n")
+        p = _run_py(
+            "import sys\n"
+            "from floatlens import cli\n"
+            "real_open = open\n"
+            "class FailingClose:\n"
+            "    def __init__(self, f): self._f = f\n"
+            "    def readline(self): return self._f.readline()\n"
+            "    def close(self):\n"
+            "        self._f.close()\n"
+            "        raise OSError(5, 'Input/output error')\n"
+            "cli.open = lambda path, mode='rb': FailingClose(real_open(path, mode))\n"
+            f"rc = cli.main(['parse', '-f', {path!r}])\n"
+            "sys.stderr.write(f'rc {rc}\\n')\n",
+            flags=("-X", "dev", "-W", "error::ResourceWarning"),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.rstrip(b"\r\n"), b"0.1  ->  0x3fb999999999999a  0x1.999999999999ap-4  repr 0.1")
+        self.assertIn(b"rc 0", p.stderr)
+        self.assertNotIn(b"internal error", p.stderr)
+        self.assertNotIn(b"cannot write output", p.stderr)
+        self.assertNotIn(b"Traceback", p.stderr)
+        self.assertNotIn(b"Exception ignored", p.stderr)
+        # A close() that fails with ValueError (an already-closed or detached
+        # stream) is swallowed the same way.
+        p = _run_py(
+            "import sys\n"
+            "from floatlens import cli\n"
+            "real_open = open\n"
+            "class DetachedClose:\n"
+            "    def __init__(self, f): self._f = f\n"
+            "    def readline(self): return self._f.readline()\n"
+            "    def close(self):\n"
+            "        self._f.close()\n"
+            "        raise ValueError('I/O operation on closed file')\n"
+            "cli.open = lambda path, mode='rb': DetachedClose(real_open(path, mode))\n"
+            f"rc = cli.main(['parse', '-f', {path!r}])\n"
+            "sys.stderr.write(f'rc {rc}\\n')\n",
+            flags=("-X", "dev", "-W", "error::ResourceWarning"),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"rc 0", p.stderr)
+        self.assertNotIn(b"internal error", p.stderr)
+        self.assertNotIn(b"Traceback", p.stderr)
+        self.assertNotIn(b"Exception ignored", p.stderr)
+
     def test_bit_pattern_arguments_accept_only_ascii_whitespace(self):
         for text in (" 0x10 ", "\t0x10\r\n", "\n0x10", " 16 ", "\t0\r\n"):
             p = run_cli("format", text, "--json")

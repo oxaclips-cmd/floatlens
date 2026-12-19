@@ -4,7 +4,8 @@ Exit codes
 ----------
 0   success (and: stdout's reader closed the pipe - the remaining output is
     discarded, the status is 0, never 120 with "Exception ignored on flushing")
-1   internal / unexpected error
+1   internal / unexpected error, or output that could not be written because
+    the device filled up (ENOSPC, EFBIG, EDQUOT)
 2   rejected input (malformed literal, bad bits, unknown command, bad usage,
     a file that cannot be opened or read, a file that is not valid UTF-8)
 3   a finite value was required but inf/nan was given
@@ -169,12 +170,18 @@ def _is_std_stream(stream) -> bool:
 
 
 def _close_reader(stream) -> None:
-    """Close a stream opened for ``-f FILE``; never close the process's stdin."""
+    """Close a stream opened for ``-f FILE`` without raising; never close the process's stdin.
+
+    Anything that goes wrong while closing input is swallowed on purpose: the
+    bytes were already read and decoded, and a close failure (EIO on a hung-up
+    network mount, a ValueError on an already-closed or detached stream) must
+    not turn a successful command into an "internal error" or a traceback.
+    """
     if stream is None or _is_std_stream(stream):
         return
     try:
         stream.close()
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
