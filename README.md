@@ -599,7 +599,7 @@ LICENSE            MIT
 
 | Criterion | Where to look |
 |---|---|
-| Functionality (30) | Nine CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
+| Functionality (30) | Ten CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
 | Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 283 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
