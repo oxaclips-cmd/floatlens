@@ -380,7 +380,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 ### Hostile input, by category
 
 Judges are invited to feed empty, malformed, huge and ambiguous input.
-`tests/test_hostile.py` (1354 lines, 66 tests) covers all four against both the
+`tests/test_hostile.py` (1359 lines, 66 tests) covers all four against both the
 library API and the real CLI through subprocesses:
 
 - **Empty and malformed:** empty strings, whitespace-only, NUL bytes, control

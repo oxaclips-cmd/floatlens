@@ -95,7 +95,11 @@ EMPTY_AND_WHITESPACE = [
     "\x00",
     "\x00\x00",
     "\u00a0",          # NBSP
+    "\u1680",          # ogham space mark
+    "\u2000",          # en quad
+    "\u2003",          # em space
     "\u2007",          # figure space
+    "\u200a",          # hair space
     "\u202f",          # narrow NBSP
     "\u3000",          # ideographic space
     "\u200b",          # zero-width space
@@ -107,6 +111,7 @@ EMPTY_AND_WHITESPACE = [
 PADDED = [
     " 1", "1 ", " 1 ", "\t1", "1\t", "\n1", "1\n", "\r1", "1\r",
     "\u00a01", "1\u00a0", "\u200b1", "1\u200b", "\ufeff1", "1\ufeff",
+    "\u20031", "1\u2003", "\u2000" + "1", "1\u200a", "\u16801",
     "\ufeff0.1", "0.1\ufeff", " 1.0\n", "1.0\r\n", "\x001", "1\x00",
     "1\x00.5", "\x0b1", "\x0c1",
 ]
@@ -139,7 +144,7 @@ SYNTAX_NEAR_MISSES = [
     "1,000", "1 000", "1'000", "1 000.5",
     "0x10", "0x1p3", "0X1P3", "0x1.8p1", "0x1.fffffffffffffp1023", "0x1p-1074",
     "0b101", "0o17", "0d10",
-    "1d5", "1D5", "1f", "1F", "1.5f", "1.5F", "1.5L", "1.5l", "1.5m", "1.5q", "1.5m",
+    "1d5", "1D5", "1f", "1F", "1.5f", "1.5F", "1.5L", "1.5l", "1.5m", "1.5q", "1.5d",
     "12abc", "abc", "1.5x", "float(1.0)", "1.0.0",
     "nan(1)", "nan(0x1)", "NAN(1)", "nan()", "snan", "qnan", "nan1", "nana", "nann",
     "nan(1", "-nan(1)", "+nan()", "NaN(payload)", "nan-ind", "nan_ind",
