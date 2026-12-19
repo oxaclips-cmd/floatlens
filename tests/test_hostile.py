@@ -11,6 +11,10 @@ against the real CLI:
 * a deterministic mutation fuzz loop over the strict grammar
 * CLI subprocess fuzzing: no traceback ever reaches stdout or stderr; exit codes
   are always 0, 2 or 3
+* CLI streams (TestCliStreams): Unicode separators that must not split lines,
+  CR/CRLF/LF files, empty and unterminated files, strict UTF-8 under any
+  locale, ASCII-only diagnostics, broken stdout pipes, closed descriptors and
+  missing stdio streams
 
 No test in this file depends on anything outside the standard library.
 """
@@ -722,6 +726,223 @@ class TestHostileCli(unittest.TestCase):
 
                 json.loads(out)  # valid JSON, exactly one line
                 self.assertEqual(len(out.strip().splitlines()), 1)
+
+
+# ---------------------------------------------------------------------------
+# CLI streams: line splitting, strict UTF-8, closed pipes, closed descriptors.
+# ---------------------------------------------------------------------------
+
+# Characters that Python's str.splitlines() (and text-mode universal newlines in
+# some languages) treat as line breaks, but which must NOT end a line in a
+# floatlens input file: a file with "0.1<VT>0.2" is one invalid literal, not
+# two valid ones.
+_UNICODE_SEPARATORS = [
+    ("VT", "\x0b"),
+    ("FF", "\x0c"),
+    ("FS", "\x1c"),
+    ("GS", "\x1d"),
+    ("RS", "\x1e"),
+    ("NEL", "\u0085"),
+    ("LS", "\u2028"),
+    ("PS", "\u2029"),
+]
+
+
+def _run_py(code: str, env: dict[str, str] | None = None, stdin: bytes | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """Run a small Python snippet in a subprocess rooted at the repo."""
+    return subprocess.run([sys.executable, "-c", code], cwd=ROOT, input=stdin, capture_output=True, env=env, timeout=timeout)
+
+
+class TestCliStreams(unittest.TestCase):
+    def _file(self, data: bytes):
+        f = tempfile.NamedTemporaryFile("wb", suffix=".txt", delete=False)
+        f.write(data)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_unicode_line_separators_do_not_split_a_line(self):
+        # A file or stdin cannot smuggle two literals where the grammar allows one.
+        for name, sep in _UNICODE_SEPARATORS:
+            data = ("0.1" + sep + "0.2\n").encode("utf-8")
+            path = self._file(data)
+            for how, args, stdin in (("file", ("parse", "-f", path), None), ("stdin", ("parse", "-f", "-"), data)):
+                p = run_cli(*args, stdin=stdin)
+                assert_no_traceback(self, p)
+                self.assertEqual(p.returncode, 2, f"{name} via {how}: rc={p.returncode} stderr={p.stderr[:200]!r}")
+                self.assertEqual(p.stdout, b"", f"{name} via {how}")
+                self.assertIn(b"not a decimal literal", p.stderr, f"{name} via {how}")
+        # Bit-pattern input (format) splits lines the same way.
+        sep = _UNICODE_SEPARATORS[-1][1]
+        data = ("0000000000000000" + sep + "3ff0000000000000\n").encode("utf-8")
+        p = run_cli("format", "-f", self._file(data))
+        assert_no_traceback(self, p)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, b"")
+        self.assertIn(b"not a bit pattern", p.stderr)
+
+    def test_lone_cr_crlf_and_lf_all_end_lines(self):
+        import json
+
+        path = self._file(b"0.1\r0.2\r\n0.3\n0.4\r")
+        p = run_cli("parse", "-f", path, "--json")
+        assert_no_traceback(self, p)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout.decode("utf-8"))], ["0.1", "0.2", "0.3", "0.4"])
+        p = run_cli("parse", "-f", "-", "--json", stdin=b"0.1\r0.2\r\n0.3\n")
+        assert_no_traceback(self, p)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout.decode("utf-8"))], ["0.1", "0.2", "0.3"])
+        # A CR-terminated blank line is still a blank line inside the input.
+        p = run_cli("parse", "-f", self._file(b"0.1\r\n\r\n0.2\r\n"))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(b"empty input", p.stderr)
+
+    def test_empty_and_unterminated_files(self):
+        import json
+
+        p = run_cli("parse", "-f", self._file(b"0.1"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"0x3fb999999999999a", p.stdout)
+        p = run_cli("parse", "-f", self._file(b""))
+        assert_no_traceback(self, p)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, b"")
+        self.assertIn(b"-f -", p.stderr)
+        self.assertNotIn(b"--stdin", p.stderr)
+        p = run_cli("sum", "-f", self._file(b""))
+        self.assertEqual(p.returncode, 2)
+        p = run_cli("sum", "-f", self._file(b""), "--allow-empty", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout.decode("utf-8"))["inputs"], [])
+        for data in (b"\n", b"\r\n", b"\r", b"0.1\n\n", b"0.1\n\n0.2\n"):
+            p = run_cli("parse", "-f", self._file(data))
+            self.assertEqual(p.returncode, 2, f"{data!r}: rc={p.returncode}")
+            self.assertIn(b"empty input", p.stderr, f"{data!r}")
+
+    def test_stdin_is_strict_utf8_whatever_the_locale(self):
+        # The -f reader works on raw bytes; the locale's preferred encoding must
+        # never decide how the input is decoded.
+        for encoding in ("latin-1", "cp1252", "ascii"):
+            env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+            env["PYTHONIOENCODING"] = encoding
+            p = _run_py("import sys; from floatlens.cli import main; sys.exit(main(['parse', '-f', '-']))", env=env, stdin=b"\xff\xfe0.1\n")
+            self.assertEqual(p.returncode, 2, f"{encoding}: {p.stderr[:200]!r}")
+            self.assertEqual(p.stdout, b"")
+            self.assertIn(b"not valid UTF-8", p.stderr, encoding)
+            self.assertNotIn(b"Traceback", p.stderr + p.stdout)
+            # Valid UTF-8 still decodes; a non-ASCII literal is escaped, not crashed on.
+            p = _run_py("import sys; from floatlens.cli import main; sys.exit(main(['parse', '-f', '-']))", env=env, stdin="1\u2192\n".encode("utf-8"))
+            self.assertEqual(p.returncode, 2, encoding)
+            self.assertEqual(p.stdout, b"")
+            p.stderr.decode("ascii")  # diagnostic text is ASCII-only under every encoding
+            self.assertIn(b"\\u2192", p.stderr, encoding)
+
+    def test_non_ascii_arguments_give_ascii_diagnostics(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        env["PYTHONIOENCODING"] = "ascii"
+        for lit in ("\u2192\u0661", "1\u2192", "\u00a00.1", "\u0661.\u0665"):
+            p = subprocess.run([sys.executable, "-m", "floatlens", "parse", lit], cwd=ROOT, capture_output=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 2, (lit, p.stderr[:200]))
+            self.assertEqual(p.stdout, b"")
+            p.stderr.decode("ascii")  # decodes cleanly as ASCII: non-ASCII was escaped
+            self.assertIn(b"not a decimal literal", p.stderr)
+            self.assertNotIn(b"Traceback", p.stderr)
+
+    def test_missing_and_unreadable_files_are_usage_errors(self):
+        for target in (os.path.join(ROOT, "no-such-file-7c1e.txt"), ROOT):
+            p = run_cli("parse", "-f", target)
+            assert_no_traceback(self, p)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertEqual(p.stdout, b"")
+            self.assertIn(b"cannot read", p.stderr)
+            self.assertNotIn(b"internal error", p.stderr)
+
+    def test_bit_pattern_arguments_accept_only_ascii_whitespace(self):
+        for text in (" 0x10 ", "\t0x10\r\n", "\n0x10", " 16 ", "\t0\r\n"):
+            p = run_cli("format", text, "--json")
+            self.assertEqual(p.returncode, 0, (ascii(text), p.stderr[:200]))
+        for text in ("\u00a00x10", "0x10\u2028", "0x10\x0b", "0x10\x0c", "\u30000x10", "\ufeff0x10", "\u00850x10", "0x10\u200b", "0x10\x1c", "\u20280x10"):
+            p = run_cli("format", text, "--json")
+            assert_no_traceback(self, p)
+            self.assertEqual(p.returncode, 2, f"{ascii(text)}: rc={p.returncode} out={p.stdout[:80]!r}")
+            self.assertEqual(p.stdout, b"")
+            self.assertIn(b"not a bit pattern", p.stderr, ascii(text))
+
+    def test_parse_without_arguments_points_at_the_file_option(self):
+        p = run_cli("parse")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, b"")
+        self.assertIn(b"-f -", p.stderr)
+        self.assertNotIn(b"--stdin", p.stderr)
+
+    def test_broken_stdout_pipe_exits_zero_without_noise(self):
+        # Reader takes one line and closes the pipe: the writer must not report
+        # 'Exception ignored on flushing sys.stdout' and must not exit 120.
+        lines = b"".join(b"0.1\n" for _ in range(4000))  # ~240 KB, far beyond any pipe buffer
+        path = self._file(lines)
+        for attempt in range(3):
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "floatlens", "parse", "-f", path],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                first = proc.stdout.readline()
+                proc.stdout.close()
+                err = proc.stderr.read()
+                rc = proc.wait(timeout=60)
+            finally:
+                proc.stderr.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(first.rstrip(), b"0.1  ->  0x3fb999999999999a  0x1.999999999999ap-4  repr 0.1", attempt)
+            self.assertEqual(rc, 0, f"attempt {attempt}: rc={rc} stderr={err[:300]!r}")
+            self.assertNotIn(b"Exception ignored", err)
+            self.assertNotIn(b"Traceback", err)
+            self.assertNotIn(b"internal error", err)
+
+    def test_closed_stdout_descriptor_in_process(self):
+        # os.close(1) before main(): every command still returns its own status,
+        # silently, and the interpreter's exit-time flush does not fail.
+        for args, expected in (("['parse','0.1','0.2']", 0), ("['parse','--help']", 0), ("['--help']", 0), ("[]", 2)):
+            code = f"import os,sys; from floatlens.cli import main; os.close(1); sys.exit(main({args}))"
+            p = _run_py(code)
+            self.assertEqual(p.returncode, expected, f"{args}: rc={p.returncode} stderr={p.stderr[:200]!r}")
+            self.assertEqual(p.stdout, b"")
+            self.assertEqual(p.stderr, b"", args)
+
+    def test_closed_stderr_and_missing_stderr_never_leak_to_stdout(self):
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        # Descriptor 2 closed: the diagnostic is dropped, rc is kept, no noise.
+        for args, expected in (("['parse','oops']", 2), ("['next','nan']", 3)):
+            code = f"import os,sys; from floatlens.cli import main; os.close(2); sys.exit(main({args}))"
+            p = _run_py(code, env=env)
+            self.assertEqual(p.returncode, expected, f"{args}: rc={p.returncode}")
+            self.assertEqual(p.stdout, b"", args)  # never falls back to stdout
+            self.assertEqual(p.stderr, b"", args)  # no 'Exception ignored' from the exit flush
+        # sys.stderr is None: same contract.
+        for args, expected in (("['parse','oops']", 2), ("['next','nan']", 3)):
+            code = f"import sys; sys.stderr=None; from floatlens.cli import main; sys.exit(main({args}))"
+            p = _run_py(code, env=env)
+            self.assertEqual(p.returncode, expected, f"{args}: rc={p.returncode}")
+            self.assertEqual(p.stdout, b"", args)
+            self.assertEqual(p.stderr, b"", args)
+        # sys.stdout is None: output is simply lost, status is kept.
+        code = "import sys; sys.stdout=None; from floatlens.cli import main; sys.exit(main(['parse','0.1']))"
+        p = _run_py(code, env=env)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stderr, b"")
+        # sys.stdin is None with -f -: a clean usage error, not an AttributeError.
+        code = "import sys; sys.stdin=None; from floatlens.cli import main; sys.exit(main(['parse','-f','-']))"
+        p = _run_py(code, env=env)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, b"")
+        self.assertIn(b"stdin is not available", p.stderr)
+        self.assertNotIn(b"Traceback", p.stderr)
 
 
 if __name__ == "__main__":

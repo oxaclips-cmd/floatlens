@@ -2,18 +2,42 @@
 
 Exit codes
 ----------
-0   success
+0   success (and: stdout's reader closed the pipe - the remaining output is
+    discarded, the status is 0, never 120 with "Exception ignored on flushing")
 1   internal / unexpected error
-2   rejected input (malformed literal, bad bits, unknown command, bad usage)
+2   rejected input (malformed literal, bad bits, unknown command, bad usage,
+    a file that cannot be opened or read, a file that is not valid UTF-8)
 3   a finite value was required but inf/nan was given
 
 Every command accepts ``--json`` and then prints exactly one JSON object on
 stdout.  Errors never print a traceback: one diagnostic line goes to stderr.
+
+Streams
+-------
+* Input (``-f FILE`` and ``-f -``) is always decoded as strict UTF-8, whatever
+  the locale says; invalid bytes are a rejected input (exit 2).  It is read
+  line by line, so the raw bytes of a huge file are never all held at once.
+* Only ``\\n``, ``\\r\\n`` and a lone ``\\r`` end a line.  The other Unicode line
+  and paragraph separators (VT, FF, FS, GS, RS, NEL, LS, PS) stay inside the
+  line, so a file cannot smuggle two literals in where the grammar allows one.
+  An empty file has no items; a final terminator ends the last line; any other
+  blank line is kept as an empty string and rejected by the parser.
+* A reader that goes away (a closed pipe on stdout) is not an error: the
+  remaining output is discarded and the exit status is 0.  Exit status 120 with
+  "Exception ignored on flushing sys.stdout" is never produced - not on a
+  command's output, not on ``--help``, and not when stdout is closed outright.
+* Diagnostics go to stderr only.  If stderr is closed, or ``sys.stderr`` is
+  ``None``, they are dropped: stdout is never used as a fallback, and the exit
+  code is still reported (2 or 3).  Diagnostic text is ASCII, so no locale or
+  console code page can turn it into an encoding error.
+* ``-f`` on a missing, unreadable or directory path, and a read error on an
+  open file, are usage errors (exit 2), never "internal error".
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Sequence
 
@@ -29,6 +53,11 @@ EXIT_INTERNAL = 1
 EXIT_BAD_INPUT = 2
 EXIT_NOT_FINITE = 3
 
+# OSError numbers that mean "the reader went away": EPIPE, EBADF and EINVAL as
+# seen on POSIX and on Windows (a broken pipe there surfaces as EINVAL from
+# flush), plus ERROR_BROKEN_PIPE and ERROR_NO_DATA where those are reported.
+_WRITE_ERROR_NUMBERS = frozenset({9, 22, 32, 109, 232})
+
 
 class UsageError(Exception):
     """Bad command-line usage (exit code 2)."""
@@ -41,7 +70,171 @@ def _shorten(text: str, limit: int = 110) -> str:
     return f"{text[:limit]}... ({len(text)} chars)"
 
 
+def _diag(text: str) -> None:
+    """Write one diagnostic line to stderr.  Never falls back to stdout, never raises.
+
+    If stderr is ``None`` or its file descriptor is closed the message is
+    dropped; the caller still returns the right exit code.  The text is made
+    ASCII-safe (non-ASCII characters become ``\\x``, ``\\u`` or ``\\U`` escapes)
+    so a console code page or ``PYTHONIOENCODING`` can never turn a diagnostic
+    into an encoding error.
+    """
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(text.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+        stream.flush()
+    except (OSError, ValueError):
+        _silence(2)
+
+
+def _silence(fd: int) -> None:
+    """Point a standard descriptor at the null device after its reader went away.
+
+    Without this the interpreter's exit-time flush of sys.stdout / sys.stderr
+    prints 'Exception ignored on flushing ...' and changes the exit status to
+    120.  If the descriptor was already closed, os.open() hands back that same
+    number and it already points at the null device; it is then left open on
+    purpose so the exit-time flush succeeds silently.
+    """
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    if devnull == fd:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(devnull)
+        except OSError:
+            pass
+
+
+class _HelpShown(Exception):
+    """``-h`` / ``--help`` was requested: the help text is already on stdout."""
+
+
+class _SilentHelp(argparse.Action):
+    """Like argparse's built-in help action, but raises instead of calling ``exit()``.
+
+    argparse's own action raises ``SystemExit(0)`` in the middle of
+    ``parse_args``, which would skip our flush of stdout; when stdout is a pipe
+    whose reader has already gone, the interpreter's exit-time flush would then
+    print 'Exception ignored on flushing sys.stdout' and exit 120.
+    """
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.print_help()
+        raise _HelpShown
+
+
+class _NoStdin:
+    """Stands in for ``sys.stdin.buffer`` when the process has no stdin at all."""
+
+    _MESSAGE = "stdin is not available to read -f -"
+
+    def read(self) -> bytes:
+        raise UsageError(self._MESSAGE)
+
+    def readline(self) -> bytes:
+        raise UsageError(self._MESSAGE)
+
+
+def _reader(path: str):
+    """``argparse`` type for ``-f``: raw bytes from stdin (``-``) or from a binary file object.
+
+    Bytes, not text: the locale's preferred encoding must not decide how input
+    is decoded.  ``_read_items`` always decodes strict UTF-8.  A missing or
+    unreadable file raises ``OSError``, which argparse turns into exit code 2.
+    """
+    if path == "-":
+        return sys.stdin.buffer if sys.stdin is not None else _NoStdin()
+    try:
+        return open(path, "rb")
+    except OSError as exc:
+        # A missing or unreadable file is bad usage (exit 2), not an internal
+        # error - and never mistaken for a broken stdout pipe.
+        raise argparse.ArgumentTypeError(f"cannot read {path!r}: {exc.strerror or exc}") from None
+
+
+def _is_std_stream(stream) -> bool:
+    """True for the process's stdio streams, which must not be closed here."""
+    return any(stream is s for s in (sys.stdin, getattr(sys.stdin, "buffer", None), sys.stdout, getattr(sys.stdout, "buffer", None)))
+
+
+def _close_reader(stream) -> None:
+    """Close a stream opened for ``-f FILE``; never close the process's stdin."""
+    if stream is None or isinstance(stream, _NoStdin) or _is_std_stream(stream):
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _drain_stdout() -> None:
+    """Flush stdout before returning.  If the reader has gone away the flush fails;
+    that is not an error, but the interpreter's exit-time flush would report it as
+    'Exception ignored on flushing sys.stdout' and exit status 120, so silence it."""
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        _silence(1)
+
+
+def _read_items(stream) -> list[str]:
+    r"""Decode strict UTF-8 and split into lines.
+
+    Universal newlines are on, so ``\n``, ``\r\n`` and a lone ``\r`` all end a
+    line.  Nothing else does: ``str.splitlines()`` is deliberately not used
+    because it also breaks on VT, FF, FS, GS, RS, NEL, LS and PS, which would
+    turn ``0.1<VT>0.2`` into two accepted literals.  An empty file has no
+    items.  Otherwise a final line terminator ends the last line rather than
+    starting an empty one; any other blank line is kept as an empty string so
+    the parser can reject it.
+
+    The stream is read one line at a time rather than all at once, so input
+    of any size is never held in memory as raw bytes.  The callers still
+    collect the decoded strings they need.
+    """
+    items: list[str] = []
+    while True:
+        chunk = stream.readline()  # binary: splits on b"\n" only
+        if not chunk:
+            break
+        # A UTF-8 multi-byte sequence never contains 0x0A or 0x0D, so a chunk
+        # boundary can never fall inside a character.
+        text = chunk.decode("utf-8", errors="strict")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        if lines[-1] == "":
+            # The chunk ended with a line terminator: it ends the last line,
+            # it does not start an empty one.  A blank line inside the input
+            # stays as "" and the parser rejects it.
+            lines.pop()
+        items.extend(lines)
+    return items
+
+
 class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        # Replace argparse's built-in help action (which calls exit() mid-parse)
+        # with one that raises _HelpShown, so main() can flush stdout itself.
+        add_help = kwargs.pop("add_help", True)
+        super().__init__(*args, add_help=False, **kwargs)
+        if add_help:
+            self.add_argument("-h", "--help", action=_SilentHelp, default=argparse.SUPPRESS, help="show this help message and exit")
+
     def error(self, message: str) -> None:  # type: ignore[override]
         raise UsageError(message)
 
@@ -63,11 +256,12 @@ class _Parser(argparse.ArgumentParser):
 def _parse_bits_arg(text: str) -> int:
     """Accept 0x-prefixed 64-bit hex or a plain decimal integer in [0, 2**64).
 
-    Leading/trailing whitespace and an optional sign are tolerated; underscores
-    and non-ASCII digits are rejected.  Out-of-range values are decided from the
-    digit count before any integer is built, so huge inputs are cheap.
+    Leading/trailing ASCII whitespace (space, tab, CR, LF) and an optional sign
+    are tolerated; underscores, non-ASCII digits and non-ASCII whitespace such as
+    NBSP or U+2028 are rejected.  Out-of-range values are decided from the digit
+    count before any integer is built, so huge inputs are cheap.
     """
-    s = text.strip()
+    s = text.strip(" \t\r\n")
     is_hex = s[:2].lower() == "0x"
     body = s[2:] if is_hex else s
     negative = body[:1] == "-"
@@ -101,14 +295,23 @@ def _emit(obj: dict, as_json: bool, lines: Sequence[str]) -> None:
 def _input_items(args: argparse.Namespace) -> list[str]:
     items = list(args.values)
     if args.file is not None:
-        items.extend(args.file.read().splitlines())
+        try:
+            try:
+                items.extend(_read_items(args.file))
+            except OSError as exc:
+                # A read failure (a vanished network file, a device that
+                # refuses reads) is bad input, exit 2 - never "internal error",
+                # and never mistaken for a broken stdout pipe.
+                raise UsageError(f"cannot read input: {exc.strerror or exc}") from None
+        finally:
+            _close_reader(args.file)
     return items
 
 
 def cmd_parse(args: argparse.Namespace) -> int:
     items = _input_items(args)
     if not items:
-        raise UsageError("parse needs at least one literal (or --file / --stdin)")
+        raise UsageError("parse needs at least one literal (or --file / -f -)")
     results = []
     for text in items:
         bits = parse_bits(text)
@@ -268,7 +471,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 
 
 def _add_file_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--file", "-f", type=argparse.FileType("r", encoding="utf-8"), help="read one value per line from FILE ('-' for stdin)")
+    p.add_argument("--file", "-f", type=_reader, help="read one value per line from FILE ('-' for stdin, always UTF-8)")
     p.add_argument("--json", action="store_true", help="emit one JSON object on stdout")
 
 
@@ -336,25 +539,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if not getattr(args, "command", None):
             parser.print_help()
+            _drain_stdout()
             return EXIT_BAD_INPUT
-        return args.func(args)
+        code = args.func(args)
+        _drain_stdout()
+        return code
+    except _HelpShown:
+        _drain_stdout()
+        return EXIT_OK
+    except SystemExit as exc:  # defensive: argparse itself should not call exit() any more
+        _drain_stdout()
+        code = exc.code
+        if code is None:
+            return EXIT_OK
+        return code if isinstance(code, int) else EXIT_INTERNAL
     except UsageError as exc:
-        print(f"floatlens: usage error: {exc}", file=sys.stderr)
+        _diag(f"floatlens: usage error: {exc}")
         return EXIT_BAD_INPUT
     except ParseError as exc:
-        print(f"floatlens: rejected input: {exc}", file=sys.stderr)
+        _diag(f"floatlens: rejected input: {exc}")
         return EXIT_BAD_INPUT
     except NotFiniteError as exc:
-        print(f"floatlens: not finite: {exc}", file=sys.stderr)
+        _diag(f"floatlens: not finite: {exc}")
         return EXIT_NOT_FINITE
     except FloatLensError as exc:
-        print(f"floatlens: error: {exc}", file=sys.stderr)
+        _diag(f"floatlens: error: {exc}")
         return EXIT_BAD_INPUT
-    except BrokenPipeError:
-        return EXIT_OK
     except UnicodeDecodeError as exc:
-        print(f"floatlens: rejected input: file is not valid UTF-8: {exc}", file=sys.stderr)
+        _diag(f"floatlens: rejected input: file is not valid UTF-8: {exc}")
         return EXIT_BAD_INPUT
+    except OSError as exc:
+        # Broken pipe (EPIPE, or Windows' EINVAL), a closed stdout (EBADF), or a
+        # reader that went away: not an error of ours.  Silence the exit-time
+        # flush and report success; what was written before the reader left is
+        # all it asked for.  Errors that name a file (open/read failures) are
+        # never write errors.
+        if exc.filename is None and (exc.errno in _WRITE_ERROR_NUMBERS or getattr(exc, "winerror", None) in _WRITE_ERROR_NUMBERS or isinstance(exc, BrokenPipeError)):
+            _silence(1)
+            return EXIT_OK
+        _diag(f"floatlens: internal error: {type(exc).__name__}: {exc}")
+        return EXIT_INTERNAL
     except Exception as exc:  # noqa: BLE001 - never leak a traceback to the user
-        print(f"floatlens: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _diag(f"floatlens: internal error: {type(exc).__name__}: {exc}")
         return EXIT_INTERNAL

@@ -125,10 +125,16 @@ naive == rounded: False
 ```
 
 Options common to the value commands: `--json` prints JSON on stdout (one object
-for one value, a list for several). `-f FILE` reads one literal per line from a
-file, `-f -` from stdin. `exact`, `info`, `next`, `prev`, `ulp` accept `--bits`
-to take raw 64-bit patterns (`0x3ff0000000000000` or decimal) instead of decimal
-literals; `bits` uses `--as-bits`; `sum` uses `--raw` and `--allow-empty`.
+for one value, a list for several). `-f FILE` reads one value per line from a
+file, `-f -` from stdin. Input is read as bytes and decoded as strict UTF-8
+whatever the locale says; only `\n`, `\r\n` and a lone `\r` end a line (the
+other Unicode line separators — VT, FF, FS, GS, RS, NEL, LS, PS — stay inside
+the line and are rejected as part of the literal). A final line terminator ends
+the last line; an empty file has no values; a blank line anywhere else is an
+empty literal and is rejected. `exact`, `info`, `next`, `prev`, `ulp` accept
+`--bits` to take raw 64-bit patterns (`0x3ff0000000000000` or decimal, with
+optional surrounding ASCII space/tab/CR/LF only) instead of decimal literals;
+`bits` uses `--as-bits`; `sum` uses `--raw` and `--allow-empty`.
 
 ```
 $ python -m floatlens parse 0.1 --json
@@ -154,7 +160,15 @@ naive == rounded: True
 | 3 | an operation that needs a finite value was given inf/nan | `next nan` → `floatlens: not finite: NaN has no next value` |
 
 Diagnostics go to stderr as one line, never a traceback; `--json` never mixes
-diagnostics into stdout.
+diagnostics into stdout. If stderr is closed or `sys.stderr` is `None` the
+diagnostic is dropped — stdout is never used as a fallback — and the exit code
+is still 2 or 3. Diagnostic text is escaped to ASCII, so no code page or
+`PYTHONIOENCODING` setting turns it into an encoding error. If stdout's reader
+closes the pipe early (`… | head -1`, `… | true`), the remaining output is
+discarded and the exit status is **0**, never 120 with `Exception ignored on
+flushing sys.stdout` — including for `--help` and for a stdout that is closed
+outright. A missing, unreadable or directory path given to `-f`, and a read
+error on an open file, are usage errors (exit 2), never "internal error".
 
 ### The one test command
 
@@ -162,14 +176,14 @@ diagnostics into stdout.
 python run_tests.py
 ```
 
-This is the whole suite: 257 tests, standard-library `unittest`, deterministic
-(fixed seeds), no network, no Go, no third-party packages, about 70 seconds on
+This is the whole suite: 268 tests, standard-library `unittest`, deterministic
+(fixed seeds), no network, no Go, no third-party packages, about 40 seconds on
 the machine above. It runs from a fresh clone and from any working directory.
 Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
 ```
-ran 257 tests in 67.1s: 257 passed, 0 failed, 0 errors, 0 skipped
+ran 268 tests in 39.5s: 268 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -300,7 +314,13 @@ the full list, or `python run_tests.py -k <word>` for one area.
 
 | Case | Tests (module.Class.method) |
 |---|---|
-| empty / whitespace input | `test_hostile.TestHostileLiteralsRejected.test_empty_and_whitespace`, `.test_empty_input_message_names_the_problem`, `.test_padded_literals`; `test_hostile.TestHostileCli.test_empty_and_whitespace_arguments`; `test_parse.TestRejected.test_rejected_literals` |
+| empty / whitespace input | `test_hostile.TestHostileLiteralsRejected.test_empty_and_whitespace`, `.test_empty_input_message_names_the_problem`, `.test_padded_literals`; `test_hostile.TestHostileCli.test_empty_and_whitespace_arguments`; `test_hostile.TestCliStreams.test_empty_and_unterminated_files`; `test_parse.TestRejected.test_rejected_literals` |
+| Unicode line/paragraph separators (VT, FF, FS, GS, RS, NEL, LS, PS) do not split a line | `test_hostile.TestCliStreams.test_unicode_line_separators_do_not_split_a_line` |
+| `-f` files: CR / CRLF / LF, unterminated last line, empty file, blank line, BOM | `test_hostile.TestCliStreams.test_lone_cr_crlf_and_lf_all_end_lines`, `.test_empty_and_unterminated_files`; `test_hostile.TestHostileCli.test_file_with_crlf_lf_and_blank_lines`, `.test_file_with_blank_line_is_rejected_cleanly`, `.test_utf8_bom_at_start_of_file_is_not_stripped`, `.test_stdin_dash_reads_values` |
+| strict UTF-8 input under a non-UTF-8 locale; ASCII-only diagnostics | `test_hostile.TestCliStreams.test_stdin_is_strict_utf8_whatever_the_locale`, `.test_non_ascii_arguments_give_ascii_diagnostics`; `test_hostile.TestHostileCli.test_invalid_utf8_on_stdin_exits_2`, `.test_binary_file_exits_2`; `test_cli.TestCompactErrorsAndEncoding.*` (4 tests) |
+| closed / broken stdout pipe, closed stderr, `sys.stdout`/`sys.stderr`/`sys.stdin` = `None` | `test_hostile.TestCliStreams.test_broken_stdout_pipe_exits_zero_without_noise`, `.test_closed_stdout_descriptor_in_process`, `.test_closed_stderr_and_missing_stderr_never_leak_to_stdout` |
+| bit-pattern arguments: ASCII whitespace only, unicode whitespace rejected | `test_hostile.TestCliStreams.test_bit_pattern_arguments_accept_only_ascii_whitespace`; `test_cli.TestStrictBitPatterns.*` (6 tests) |
+| `-f` on a missing file, a directory, or unreadable | `test_hostile.TestCliStreams.test_missing_and_unreadable_files_are_usage_errors`; `test_hostile.TestHostileCli.test_file_that_is_a_directory_exits_2`, `.test_file_missing_exits_2` |
 | huge exponents, O(len) time | `test_hostile.TestHugeInputs.test_huge_exponents`; `test_parse.TestLargeAndHostileLiterals.test_huge_exponents_are_cheap_and_correct`, `.test_overlong_significant_with_huge_exponent` |
 | 10,000+ digit literal | `test_hostile.TestHugeInputs.test_massive_digit_strings`, `.test_sticky_tail_just_above_midpoint_at_100k_digits`; `test_parse.TestLargeAndHostileLiterals.test_long_literal_10000_digits`, `.test_repeating_long_literal`, `.test_digits_beyond_cap`, `.test_sticky_tail_beyond_cap_just_above_midpoint`, `.test_cap_constant`, `.test_leading_zeros_do_not_count_as_significant` |
 | subnormals `5e-324`, `1e-323`, `1e-324` | `test_parse.TestRoundingBoundaries.test_subnormal_grid_ties`; `test_format.TestShortestProperty.test_subnormals_match_cpython_repr`; `test_format.TestKnownValues.test_notable_boundaries`; `test_bits.TestHexFloat.test_known_spellings` |
@@ -318,14 +338,14 @@ the full list, or `python run_tests.py -k <word>` for one area.
 ### Hostile input, by category
 
 Judges are invited to feed empty, malformed, huge and ambiguous input.
-`tests/test_hostile.py` (728 lines, 47 tests) covers all four against both the
+`tests/test_hostile.py` (949 lines, 58 tests) covers all four against both the
 library API and the real CLI through subprocesses:
 
 - **Empty and malformed:** empty strings, whitespace-only, NUL bytes, control
   characters in every position, zero-width characters, UTF-8 BOM in a file,
-  CRLF/LF/blank lines, non-ASCII digits and minus signs, 121 syntax near-misses,
-  non-string inputs, non-UTF-8 bytes on stdin and in files, missing files and
-  directories.
+  CRLF/LF/CR/blank lines, non-ASCII digits and minus signs, 121 syntax
+  near-misses, non-string inputs, non-UTF-8 bytes on stdin and in files, missing
+  files and directories.
 - **Huge:** digit strings up to 200,000 digits, exponents with 100,000 digits,
   a literal whose tail sits a hair above a midpoint at 100,000 digits, a 50,000
   element `exact_sum`, error messages capped in length.
@@ -335,6 +355,23 @@ library API and the real CLI through subprocesses:
 - **CLI robustness:** random argument fuzz never produces a traceback; exit
   codes are only 0, 2 or 3; `--json` never mixes diagnostics into stdout;
   unknown commands and options exit 2.
+- **Streams and descriptors** (`TestCliStreams`, 11 tests): the eight Unicode
+  separators that `str.splitlines()` honours (VT, FF, FS, GS, RS, NEL, LS, PS)
+  do not split a line, in a file or on stdin, for decimals and bit patterns;
+  lone CR, CRLF, LF, an unterminated last line, an empty file and blank lines;
+  strict UTF-8 on stdin under a `latin-1`, `cp1252` and `ascii` locale; ASCII
+  diagnostics under `PYTHONIOENCODING=ascii`; bit-pattern arguments taking
+  ASCII whitespace only; a broken stdout pipe (4000 lines, 3 attempts) exiting
+  0 with no `Exception ignored`; closed stdout (0 / 0 / 0 / 2 for parse, parse
+  --help, --help, no command); closed stderr and `sys.stderr = None` dropping
+  the diagnostic while keeping exit 2 or 3 and never writing it to stdout.
+
+### Hostile-input tests: self-contained where it matters
+
+The stream tests call `run_cli` (a real subprocess) or a tiny `-c` snippet so
+they also cover interpreter start-up and exit-time flush behaviour, without
+relying on bash or any shell redirection — the same tests run on Windows,
+macOS and Linux. They use temporary files only and leave no state behind.
 
 ### Limits (honest list)
 
@@ -416,7 +453,11 @@ patterns, which CPython's value model hides.
   `decimal_parse.py`.
 - **The CLI never crashes.** Diagnostics are one line on stderr, bounded in
   length so a 100,000-digit bad input cannot flood the terminal, and no
-  traceback is ever printed. Exit codes are part of the interface.
+  traceback is ever printed. Exit codes are part of the interface. Streams are
+  handled the way a pipeline expects: input is strict UTF-8 and read line by
+  line; a closed stdout pipe exits 0 silently; diagnostics never fall back to
+  stdout and are ASCII-escaped; `-h`/`--help` goes through the same flush path
+  as every other command (argparse's own `exit()` is replaced).
 - **Tests are the specification.** Every claim in this README maps to a named
   test; `PLAN.md` records the plan, but README and tests record what shipped.
 
@@ -475,7 +516,7 @@ LICENSE            MIT
 | Criterion | Where to look |
 |---|---|
 | Functionality (30) | Nine CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
-| Discipline Mastery (30) | Correctness defined by IEEE 754; two independent oracles; 257 tests including hostile-input suite, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
+| Discipline Mastery (30) | Correctness defined by IEEE 754; two independent oracles; 268 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
 
