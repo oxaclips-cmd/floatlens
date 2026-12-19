@@ -614,6 +614,34 @@ class TestHostileCli(unittest.TestCase):
             p = self._check(*args, expect=(2,))
             self.assertNotIn(b"Traceback", p.stderr)
 
+    def test_truncated_options_are_usage_errors_not_abbreviations(self):
+        # argparse would accept any unambiguous prefix (--jso for --json, --fi
+        # for --file).  floatlens matches option names exactly instead, so a
+        # truncated or mistyped option is a usage error with nothing on stdout.
+        cases = (
+            ("parse", "--jso", "1"),
+            ("parse", "--js", "1"),
+            ("parse", "--fi", "no-such-file", "1"),
+            ("exact", "--jso", "1"),
+            ("bits", "--as-bit", "0x3ff0000000000000"),
+            ("info", "--bit", "0x3ff0000000000000"),
+            ("sum", "--ra", "0x3ff0000000000000"),
+            ("sum", "--allow", "1.0"),
+            ("parse", "--j", "1"),
+        )
+        for args in cases:
+            p = self._check(*args, expect=(2,))
+            self.assertEqual(p.stdout, b"", args)
+            self.assertIn(b"usage error: unrecognized arguments", p.stderr, args)
+        # The exact spellings still work.
+        p = self._check("parse", "--json", "1", expect=(0,))
+        self.assertTrue(p.stdout.startswith(b"{"))
+        p = self._check("bits", "--as-bits", "0x3ff0000000000000", expect=(0,))
+        self.assertIn(b"1.0", p.stdout)
+        p = self._check("info", "--bits", "0x3ff0000000000000", expect=(0,))
+        p = self._check("sum", "--raw", "0x3ff0000000000000", expect=(0,))
+        p = self._check("sum", "--allow-empty", expect=(0,))
+
     def test_non_finite_operations_exit_3(self):
         # Math operations on non-finite values: exit 3 with a one-line message.
         for args in (("ulp", "inf"), ("ulp", "nan"), ("ulp", "-inf"), ("next", "nan"), ("prev", "nan"), ("ulp", "1.0", "nan"), ("ulp", "nan", "1.0")):
@@ -752,9 +780,9 @@ _UNICODE_SEPARATORS = [
 ]
 
 
-def _run_py(code: str, env: dict[str, str] | None = None, stdin: bytes | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
+def _run_py(code: str, env: dict[str, str] | None = None, stdin: bytes | None = None, timeout: float = 60.0, flags: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """Run a small Python snippet in a subprocess rooted at the repo."""
-    return subprocess.run([sys.executable, "-c", code], cwd=ROOT, input=stdin, capture_output=True, env=env, timeout=timeout)
+    return subprocess.run([sys.executable, *flags, "-c", code], cwd=ROOT, input=stdin, capture_output=True, env=env, timeout=timeout)
 
 
 class TestCliStreams(unittest.TestCase):
@@ -862,6 +890,57 @@ class TestCliStreams(unittest.TestCase):
             self.assertIn(b"cannot read", p.stderr)
             self.assertNotIn(b"internal error", p.stderr)
 
+    def test_file_option_is_never_left_open_by_a_usage_error(self):
+        # -f is opened only when the input is read.  A usage error found while
+        # parsing arguments (unknown option, abbreviated option, an option
+        # missing its argument) must not open the file at all or leak the
+        # stream: under -X dev a leaked file prints "ResourceWarning: unclosed
+        # file" and "Exception ignored" at exit, which no diagnostic should
+        # ever look like.
+        path = self._file(b"0.1\n")
+        for extra in (["--bogus"], ["--jso", "1"], ["--json=maybe"], ["--file"]):
+            p = _run_py(
+                "import sys\n"
+                "from floatlens.cli import main\n"
+                f"rc = main(['parse', '-f', {path!r}, *{extra!r}])\n"
+                "sys.stderr.write(f'rc {rc}\\n')\n",
+                flags=("-X", "dev", "-W", "error::ResourceWarning"),
+            )
+            self.assertIn(b"rc 2", p.stderr, extra)
+            self.assertIn(b"floatlens: usage error", p.stderr, extra)
+            self.assertNotIn(b"ResourceWarning", p.stderr, extra)
+            self.assertNotIn(b"unclosed file", p.stderr, extra)
+            self.assertNotIn(b"Exception ignored", p.stderr, extra)
+            self.assertNotIn(b"Traceback", p.stderr, extra)
+            self.assertEqual(p.stdout, b"", extra)
+        # A repeated -f is not an error: the last one wins (argparse's normal
+        # store semantics).  The earlier path is never opened, so it cannot
+        # leak either, and the file that is read is closed.
+        p = _run_py(
+            "import sys\n"
+            "from floatlens.cli import main\n"
+            f"rc = main(['parse', '-f', {path!r}, '-f', {path!r}])\n"
+            "sys.stderr.write(f'rc {rc}\\n')\n",
+            flags=("-X", "dev", "-W", "error::ResourceWarning"),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.rstrip(b"\r\n"), b"0.1  ->  0x3fb999999999999a  0x1.999999999999ap-4  repr 0.1")
+        self.assertIn(b"rc 0", p.stderr)
+        self.assertNotIn(b"ResourceWarning", p.stderr)
+        self.assertNotIn(b"Exception ignored", p.stderr)
+        # A missing file with a valid command line still reports "cannot read".
+        p = _run_py(
+            "import sys\n"
+            "from floatlens.cli import main\n"
+            f"rc = main(['parse', '-f', {os.path.join(ROOT, 'no-such-file-7c1e.txt')!r}])\n"
+            "sys.stderr.write(f'rc {rc}\\n')\n",
+            flags=("-X", "dev", "-W", "error::ResourceWarning"),
+        )
+        self.assertIn(b"rc 2", p.stderr)
+        self.assertIn(b"cannot read", p.stderr)
+        self.assertNotIn(b"internal error", p.stderr)
+        self.assertNotIn(b"ResourceWarning", p.stderr)
+
     def test_bit_pattern_arguments_accept_only_ascii_whitespace(self):
         for text in (" 0x10 ", "\t0x10\r\n", "\n0x10", " 16 ", "\t0\r\n"):
             p = run_cli("format", text, "--json")
@@ -947,6 +1026,67 @@ class TestCliStreams(unittest.TestCase):
         self.assertEqual(p.stdout, b"")
         self.assertIn(b"stdin is not available", p.stderr)
         self.assertNotIn(b"Traceback", p.stderr)
+
+    def test_disk_full_on_stdout_exits_1_without_losing_the_diagnostic(self):
+        # A reader that went away exits 0; a device that cannot store the output
+        # (ENOSPC / EFBIG / EDQUOT: disk full, file-size limit, quota) loses data.
+        # That is a real failure: exit 1, one 'cannot write output' diagnostic on
+        # stderr, no traceback, and the exit-time flush does not print
+        # 'Exception ignored' or turn the status into 120.
+        for errno_value in (28, 27, 122):
+            code = (
+                "import sys\n"
+                "from floatlens.cli import main\n"
+                "class Full:\n"
+                "    def __init__(self):\n"
+                "        self.armed = True\n"
+                "    def write(self, s):\n"
+                "        if self.armed:\n"
+                f"            raise OSError({errno_value}, 'No space left on device')\n"
+                "        return len(s)\n"
+                "    def flush(self):\n"
+                "        if self.armed:\n"
+                f"            raise OSError({errno_value}, 'No space left on device')\n"
+                "full = Full()\n"
+                "sys.stdout = full\n"
+                "rc = main(['parse', '0.1'])\n"
+                "full.armed = False\n"
+                "sys.stdout = sys.__stdout__\n"
+                "sys.stderr.write(f'rc {rc}\\n')\n"
+            )
+            p = _run_py(code)
+            self.assertEqual(p.returncode, 0, f"errno {errno_value}: harness failed: {p.stderr[:300]!r}")
+            self.assertIn(b"rc 1", p.stderr, f"errno {errno_value}")
+            self.assertIn(b"floatlens: cannot write output", p.stderr, f"errno {errno_value}")
+            self.assertNotIn(b"internal error", p.stderr, f"errno {errno_value}")
+            self.assertNotIn(b"Traceback", p.stderr, f"errno {errno_value}")
+            self.assertNotIn(b"Exception ignored", p.stderr, f"errno {errno_value}")
+        # A write error that names a file (e.g. the input file, not stdout) is not
+        # mistaken for a full output device: it stays an internal error.
+        code = (
+            "import sys\n"
+            "from floatlens.cli import main\n"
+            "class Full:\n"
+            "    def __init__(self):\n"
+            "        self.armed = True\n"
+            "    def write(self, s):\n"
+            "        if self.armed:\n"
+            "            e = OSError(28, 'No space left on device')\n"
+            "            e.filename = 'some-file'\n"
+            "            raise e\n"
+            "        return len(s)\n"
+            "    def flush(self):\n"
+            "        pass\n"
+            "full = Full()\n"
+            "sys.stdout = full\n"
+            "rc = main(['parse', '0.1'])\n"
+            "full.armed = False\n"
+            "sys.stdout = sys.__stdout__\n"
+            "sys.stderr.write(f'rc {rc}\\n')\n"
+        )
+        p = _run_py(code)
+        self.assertIn(b"rc 1", p.stderr)
+        self.assertIn(b"floatlens: internal error", p.stderr)
 
 
 # ---------------------------------------------------------------------------

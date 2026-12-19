@@ -26,6 +26,8 @@ Streams
   remaining output is discarded and the exit status is 0.  Exit status 120 with
   "Exception ignored on flushing sys.stdout" is never produced - not on a
   command's output, not on ``--help``, and not when stdout is closed outright.
+  A full disk or file-size limit (ENOSPC, EFBIG, EDQUOT) is different: output
+  was lost, so it exits 1 with one ``cannot write output`` diagnostic.
 * Diagnostics go to stderr only.  If stderr is closed, or ``sys.stderr`` is
   ``None``, they are dropped: stdout is never used as a fallback, and the exit
   code is still reported (2 or 3).  Diagnostic text is ASCII, so no locale or
@@ -57,6 +59,10 @@ EXIT_NOT_FINITE = 3
 # seen on POSIX and on Windows (a broken pipe there surfaces as EINVAL from
 # flush), plus ERROR_BROKEN_PIPE and ERROR_NO_DATA where those are reported.
 _WRITE_ERROR_NUMBERS = frozenset({9, 22, 32, 109, 232})
+
+# OSError numbers for a full disk or multi-line write limit.  Unlike a reader
+# that went away, these mean output was lost, so they exit 1, not 0.
+_STORAGE_FULL_NUMBERS = frozenset({27, 28, 122})  # EFBIG, ENOSPC, EDQUOT (Linux)
 
 
 class UsageError(Exception):
@@ -136,33 +142,25 @@ class _SilentHelp(argparse.Action):
         raise _HelpShown
 
 
-class _NoStdin:
-    """Stands in for ``sys.stdin.buffer`` when the process has no stdin at all."""
-
-    _MESSAGE = "stdin is not available to read -f -"
-
-    def read(self) -> bytes:
-        raise UsageError(self._MESSAGE)
-
-    def readline(self) -> bytes:
-        raise UsageError(self._MESSAGE)
-
-
-def _reader(path: str):
-    """``argparse`` type for ``-f``: raw bytes from stdin (``-``) or from a binary file object.
+def _open_reader(path: str):
+    """Open ``-f`` input: raw bytes from stdin (``-``) or from a binary file object.
 
     Bytes, not text: the locale's preferred encoding must not decide how input
-    is decoded.  ``_read_items`` always decodes strict UTF-8.  A missing or
-    unreadable file raises ``OSError``, which argparse turns into exit code 2.
+    is decoded.  ``_read_items`` always decodes strict UTF-8.  Opening is
+    deferred until the input is actually read, so a usage error detected while
+    parsing arguments (an unknown option, an abbreviated option such as
+    ``--jso``, an option missing its argument) cannot leave an open file
+    behind.  A missing or unreadable file is bad usage (exit 2), not an
+    internal error.
     """
     if path == "-":
-        return sys.stdin.buffer if sys.stdin is not None else _NoStdin()
+        if sys.stdin is None:
+            raise UsageError("stdin is not available to read -f -")
+        return sys.stdin.buffer
     try:
         return open(path, "rb")
     except OSError as exc:
-        # A missing or unreadable file is bad usage (exit 2), not an internal
-        # error - and never mistaken for a broken stdout pipe.
-        raise argparse.ArgumentTypeError(f"cannot read {path!r}: {exc.strerror or exc}") from None
+        raise UsageError(f"cannot read {path!r}: {exc.strerror or exc}") from None
 
 
 def _is_std_stream(stream) -> bool:
@@ -172,7 +170,7 @@ def _is_std_stream(stream) -> bool:
 
 def _close_reader(stream) -> None:
     """Close a stream opened for ``-f FILE``; never close the process's stdin."""
-    if stream is None or isinstance(stream, _NoStdin) or _is_std_stream(stream):
+    if stream is None or _is_std_stream(stream):
         return
     try:
         stream.close()
@@ -231,6 +229,9 @@ class _Parser(argparse.ArgumentParser):
         # Replace argparse's built-in help action (which calls exit() mid-parse)
         # with one that raises _HelpShown, so main() can flush stdout itself.
         add_help = kwargs.pop("add_help", True)
+        # Option names are matched exactly: a mistyped or truncated option such
+        # as --jso is a usage error, not silently accepted as --json.
+        kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, add_help=False, **kwargs)
         if add_help:
             self.add_argument("-h", "--help", action=_SilentHelp, default=argparse.SUPPRESS, help="show this help message and exit")
@@ -295,16 +296,17 @@ def _emit(obj: dict, as_json: bool, lines: Sequence[str]) -> None:
 def _input_items(args: argparse.Namespace) -> list[str]:
     items = list(args.values)
     if args.file is not None:
+        stream = _open_reader(args.file)
         try:
             try:
-                items.extend(_read_items(args.file))
+                items.extend(_read_items(stream))
             except OSError as exc:
                 # A read failure (a vanished network file, a device that
                 # refuses reads) is bad input, exit 2 - never "internal error",
                 # and never mistaken for a broken stdout pipe.
                 raise UsageError(f"cannot read input: {exc.strerror or exc}") from None
         finally:
-            _close_reader(args.file)
+            _close_reader(stream)
     return items
 
 
@@ -471,7 +473,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 
 
 def _add_file_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--file", "-f", type=_reader, help="read one value per line from FILE ('-' for stdin, always UTF-8)")
+    p.add_argument("--file", "-f", metavar="FILE", help="read one value per line from FILE ('-' for stdin, always UTF-8)")
     p.add_argument("--json", action="store_true", help="emit one JSON object on stdout")
 
 
@@ -577,6 +579,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if exc.filename is None and (exc.errno in _WRITE_ERROR_NUMBERS or getattr(exc, "winerror", None) in _WRITE_ERROR_NUMBERS or isinstance(exc, BrokenPipeError)):
             _silence(1)
             return EXIT_OK
+        if exc.filename is None and exc.errno in _STORAGE_FULL_NUMBERS:
+            # The output device filled up (disk full, file size limit, quota):
+            # output was lost, so this is a real failure - but the full
+            # diagnostic still goes to stderr and the exit-time flush stays quiet.
+            _diag(f"floatlens: cannot write output: {exc.strerror or exc}")
+            _silence(1)
+            return EXIT_INTERNAL
         _diag(f"floatlens: internal error: {type(exc).__name__}: {exc}")
         return EXIT_INTERNAL
     except Exception as exc:  # noqa: BLE001 - never leak a traceback to the user

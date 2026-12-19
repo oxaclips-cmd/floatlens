@@ -155,7 +155,7 @@ naive == rounded: True
 | Code | Meaning | Example |
 |---|---|---|
 | 0 | success | any well-formed command |
-| 1 | internal error (a bug; reported without a traceback) | — |
+| 1 | internal error (a bug; reported without a traceback), or output that could not be written because the device filled up (ENOSPC, EFBIG, EDQUOT) | `floatlens: cannot write output: No space left on device` |
 | 2 | rejected input or bad usage | `parse oops` → `floatlens: rejected input: not a decimal literal: 'oops'` |
 | 3 | an operation that needs a finite value was given inf/nan | `next nan` → `floatlens: not finite: NaN has no next value` |
 
@@ -167,8 +167,15 @@ is still 2 or 3. Diagnostic text is escaped to ASCII, so no code page or
 closes the pipe early (`… | head -1`, `… | true`), the remaining output is
 discarded and the exit status is **0**, never 120 with `Exception ignored on
 flushing sys.stdout` — including for `--help` and for a stdout that is closed
-outright. A missing, unreadable or directory path given to `-f`, and a read
-error on an open file, are usage errors (exit 2), never "internal error".
+outright. A full disk or file-size limit is not a reader going away: output
+was lost, so it exits 1 with one `floatlens: cannot write output: …` line on
+stderr and no exit-time flush noise. A missing, unreadable or directory path
+given to `-f`, and a read error on an open file, are usage errors (exit 2),
+never "internal error". The `-f` file is opened only when the input is
+actually read, so a usage error found while parsing arguments (an unknown
+option, an abbreviated option such as `--jso`, an option missing its
+argument) exits 2 without ever opening the file or leaking the stream. Option
+names are matched exactly (`--jso` is not accepted as `--json`).
 
 ### The one test command
 
@@ -176,14 +183,14 @@ error on an open file, are usage errors (exit 2), never "internal error".
 python run_tests.py
 ```
 
-This is the whole suite: 272 tests, standard-library `unittest`, deterministic
+This is the whole suite: 282 tests, standard-library `unittest`, deterministic
 (fixed seeds), no network, no Go, no third-party packages, about a minute on
 the machine above. It runs from a fresh clone and from any working directory.
 Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
 ```
-ran 272 tests in 58.4s: 272 passed, 0 failed, 0 errors, 0 skipped
+ran 282 tests in 60.3s: 282 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -196,6 +203,22 @@ against **independent oracles** — never the same code twice:
   `struct`.
 - **Go 1.26.5**: `strconv.ParseFloat` and `strconv.FormatFloat(…, -1, 64)` — a
   second implementation written independently, in another language.
+- **An exact-rational reference** (`test_parse.TestExactRationalOracle`, 7
+  tests, 4,414 literals): the literal is turned into an exact `Fraction` and
+  compared with integer arithmetic against the two binary64 values that
+  straddle it — no float rounding, no `Decimal`, and no code from the package
+  under test. It uses a different classification from the product's (bit-length
+  estimate, normal and subnormal grids, explicit overflow and underflow
+  thresholds) and covers random literals, the subnormal grid and the
+  `2^-1075` tie, the smallest normal and its midpoint with the largest
+  subnormal, the overflow threshold (the midpoint between the largest finite
+  value and `2^1024`, which ties to infinity), exact midpoints between random
+  normal and subnormal neighbours with one-decimal-unit perturbations, the
+  `2^53` integer boundary, and 800+-digit literals that take the sticky-tail
+  path (including the kept+1 carry and the classic "round kept+1 as exact" bug,
+  which this test fails on). The oracle also checks itself against CPython
+  before judging the product, so a bug in the oracle cannot hide a bug in
+  floatlens.
 
 The oracle outputs are frozen in `tests/vectors/*.json` (seed 20261219, generated
 by `tools/gen_vectors.py`), so the test command needs neither Go nor the exact
@@ -211,9 +234,9 @@ CPython version used to make them. Seven files:
 | `neighbors_cpython.json` | 2,189 | CPython `math.nextafter` / `math.ulp` |
 | `fsum_cpython.json` | 410 | CPython `math.fsum` |
 
-`tests/test_vectors.py` also asserts the two oracles agree with each other on the
-shared corpus (more than 3,000 literals), and pins the two divergences that exist
-(see Conventions).
+`tests/test_vectors.py` also asserts the two oracles agree on the 3,574 literals
+they share (CPython has two extra: `-nan` and `+nan`, which Go rejects), apart
+from NaN payloads, and pins every divergence (see Conventions).
 
 On top of the frozen vectors, the suite runs **live differential tests** against
 CPython in the same process (3,000 random in-grammar literals, 3,000 full-range
@@ -230,6 +253,21 @@ traceback), and the **hostile-input suite** (`tests/test_hostile.py`).
 confirms the checked-in vectors are byte-for-byte reproducible (requires Go on
 `PATH`; development only, not needed to run the tests). `--no-go` skips the Go
 half.
+
+During development the parser and formatter were also cross-checked, outside
+the suite and not shipped, against three further implementations, with zero
+mismatches on the product:
+
+- **Ryu in libstdc++** (`std::from_chars` / `std::to_chars`, GCC 16.1): 53,673
+  literals parsed and 30,000 random 64-bit patterns formatted, including
+  midpoints, subnormals and 800+-digit literals.
+- **The C library's `strtod`** (mingw-w64, GCC 16.1): 32,337 literals. That
+  library had one bug of its own (`strtod("1.320736327839163e+269")`), which
+  floatlens gets right.
+- **An exact-`Fraction` reference** (the same method as
+  `TestExactRationalOracle`): 24,442 literals.
+
+Those runs need a C/C++ compiler and are not part of the one test command.
 
 The library API mirrors the CLI: `parse_bits`, `parse`, `format_bits`,
 `format_float`, `shortest_digits`, `exact_decimal`, `breakdown`, `hex_float`,
@@ -321,13 +359,16 @@ the full list, or `python run_tests.py -k <word>` for one area.
 | closed / broken stdout pipe, closed stderr, `sys.stdout`/`sys.stderr`/`sys.stdin` = `None` | `test_hostile.TestCliStreams.test_broken_stdout_pipe_exits_zero_without_noise`, `.test_closed_stdout_descriptor_in_process`, `.test_closed_stderr_and_missing_stderr_never_leak_to_stdout` |
 | bit-pattern arguments: ASCII whitespace only, unicode whitespace rejected | `test_hostile.TestCliStreams.test_bit_pattern_arguments_accept_only_ascii_whitespace`; `test_cli.TestStrictBitPatterns.*` (6 tests) |
 | `-f` on a missing file, a directory, or unreadable | `test_hostile.TestCliStreams.test_missing_and_unreadable_files_are_usage_errors`; `test_hostile.TestHostileCli.test_file_that_is_a_directory_exits_2`, `.test_file_missing_exits_2` |
+| option names matched exactly; truncated options like `--jso`, `--as-bit`, `--ra`, `--allow` are usage errors | `test_hostile.TestHostileCli.test_truncated_options_are_usage_errors_not_abbreviations` |
+| `-f` opened lazily: a usage error never opens the file or leaks the stream | `test_hostile.TestCliStreams.test_file_option_is_never_left_open_by_a_usage_error` |
+| full output device (ENOSPC, EFBIG, EDQUOT) exits 1 with one `cannot write output` line | `test_hostile.TestCliStreams.test_disk_full_on_stdout_exits_1_without_losing_the_diagnostic` |
 | huge exponents, O(len) time | `test_hostile.TestHugeInputs.test_huge_exponents`; `test_parse.TestLargeAndHostileLiterals.test_huge_exponents_are_cheap_and_correct`, `.test_overlong_significant_with_huge_exponent` |
 | 10,000+ digit literal | `test_hostile.TestHugeInputs.test_massive_digit_strings`, `.test_sticky_tail_just_above_midpoint_at_100k_digits`; `test_parse.TestLargeAndHostileLiterals.test_long_literal_10000_digits`, `.test_repeating_long_literal`, `.test_digits_beyond_cap`, `.test_sticky_tail_beyond_cap_just_above_midpoint`, `.test_cap_constant`, `.test_leading_zeros_do_not_count_as_significant` |
 | subnormals `5e-324`, `1e-323`, `1e-324` | `test_parse.TestRoundingBoundaries.test_subnormal_grid_ties`; `test_format.TestShortestProperty.test_subnormals_match_cpython_repr`; `test_format.TestKnownValues.test_notable_boundaries`; `test_bits.TestHexFloat.test_known_spellings` |
 | underflow tie at `2^-1075` (both sides) | `test_hostile.TestAmbiguousLiterals.test_underflow_tie_exact`, `.test_table`; `test_parse.TestRoundingBoundaries.test_underflow_boundary` |
 | overflow tie at `2^1024 − 2^970` (both sides) | `test_hostile.TestAmbiguousLiterals.test_overflow_tie_exact`, `.test_table`; `test_parse.TestRoundingBoundaries.test_overflow_boundary`; `test_exactsum.TestKnownSums.test_overflow_tie_rounds_to_inf`, `.test_overflow_just_below_midpoint_stays_finite` |
-| midpoint ties-to-even (`9007199254740993`, `9007199254740995`, `1 + 2^-53`) | `test_parse.TestRoundingBoundaries.test_midpoint_ties_to_even_integers`, `.test_midpoint_at_one_plus_half_ulp`; `test_hostile.TestAmbiguousLiterals.test_half_way_at_power_of_two_boundaries`, `.test_table`; `test_parse.TestOracleDifferential.test_midpoints_between_random_neighbours`, `.test_adjacent_to_midpoints` |
-| `-0`, `-0.0`, `+0` | `test_parse.TestBasicValues.test_zero_and_signed_zero`; `test_format.TestSpecialValues.test_zero`; `test_ulp.TestNextPrev.test_known_steps`; `test_hostile.TestHostileApiInputs.test_prev_next_walk_across_zero`; `test_exactsum.TestKnownSums.test_signed_zero_inputs_give_positive_zero`, `.test_zero_sum_with_all_negative_zero_inputs` |
+| midpoint ties-to-even (`9007199254740993`, `9007199254740995`, `1 + 2^-53`) | `test_parse.TestRoundingBoundaries.test_midpoint_ties_to_even_integers`, `.test_midpoint_at_one_plus_half_ulp`; `test_hostile.TestAmbiguousLiterals.test_half_way_at_power_of_two_boundaries`, `.test_table`; `test_parse.TestOracleDifferential.test_midpoints_between_random_neighbours`, `.test_adjacent_to_midpoints`; `test_parse.TestExactRationalOracle.test_exact_midpoints_and_their_neighbours`, `.test_subnormal_midpoints`, `.test_long_literals_use_the_sticky_tail_correctly` |
+| `-0`, `-0.0`, `+0` | `test_parse.TestBasicValues.test_zero_and_signed_zero`; `test_format.TestSpecialValues.test_zero`; `test_ulp.TestNextPrev.test_known_steps`; `test_hostile.TestHostileApiInputs.test_prev_next_walk_across_zero`; `test_exactsum.TestKnownSums.test_signed_zero_inputs_give_positive_zero`, `test_exactsum.TestAsDictAndApi.test_zero_sum_with_all_negative_zero_inputs` |
 | `nan`, `-nan`, `inf`, `-infinity`, `infinity` | `test_parse.TestBasicValues.test_specials`; `test_format.TestSpecialValues.test_infinities`, `.test_nan_payload_and_sign_are_not_rendered`; `test_bits.TestDecode.test_decode_inf_and_nan`; `test_hostile.TestHostileApiInputs.test_non_finite_operations_raise_not_finite`; `test_hostile.TestHostileCli.test_non_finite_operations_exit_3`, `.test_exact_of_non_finite_prints_its_name`; `test_cli.TestNextPrevUlpCommands.test_nan_without_dash_parses_as_literal` |
 | hex floats, unicode digits, underscores, `1e`, `.e1`, `.`, `1.2.3` rejected | `test_hostile.TestHostileLiteralsRejected.test_syntax_near_misses`, `.test_non_ascii_digits_and_signs`, `.test_embedded_control_characters`, `.test_non_string_inputs`, `.test_parse_error_messages_never_echo_unbounded_input`, `.test_long_invalid_literal_error_is_shortened`; `test_parse.TestRejected.test_rejected_literals`, `.test_accepted_edge_syntax`, `.test_parse_error_is_value_error`, `.test_rejects_non_string`; `test_cli.TestStrictBitPatterns.*` (6 tests); `test_hostile.TestMutationFuzz.test_parser_mutations_match_oracle` |
 | `1e23` vs `9.999999999999999e22` | `test_format.TestKnownValues.test_known_decimal_renderings`, `.test_rounding_up_to_next_power_of_ten`; `test_cli.TestBitsAndInfoCommands.test_info_json`; selftest check `1e23 shortest` |
@@ -339,7 +380,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 ### Hostile input, by category
 
 Judges are invited to feed empty, malformed, huge and ambiguous input.
-`tests/test_hostile.py` (1162 lines, 62 tests) covers all four against both the
+`tests/test_hostile.py` (1302 lines, 65 tests) covers all four against both the
 library API and the real CLI through subprocesses:
 
 - **Empty and malformed:** empty strings, whitespace-only, NUL bytes, control
@@ -353,10 +394,12 @@ library API and the real CLI through subprocesses:
 - **Ambiguous:** exact ties at power-of-two boundaries, underflow tie
   `2^-1075`, overflow tie `2^1024 − 2^970`, 752-digit midpoint literals, all
   checked against CPython.
-- **CLI robustness:** random argument fuzz never produces a traceback; exit
-  codes are only 0, 2 or 3; `--json` never mixes diagnostics into stdout;
-  unknown commands and options exit 2.
-- **Streams and descriptors** (`TestCliStreams`, 11 tests): the eight Unicode
+- **CLI robustness:** random argument fuzz never produces a traceback and
+  exits only 0, 2 or 3; `--json` never mixes diagnostics into stdout; unknown
+  commands and options exit 2; option names are matched exactly, so a
+  truncated option (`--jso`, `--as-bit`, `--ra`, …) is a usage error rather
+  than a silent abbreviation of `--json`, `--as-bits`, `--raw`.
+- **Streams and descriptors** (`TestCliStreams`, 13 tests): the eight Unicode
   separators that `str.splitlines()` honours (VT, FF, FS, GS, RS, NEL, LS, PS)
   do not split a line, in a file or on stdin, for decimals and bit patterns;
   lone CR, CRLF, LF, an unterminated last line, an empty file and blank lines;
@@ -365,7 +408,15 @@ library API and the real CLI through subprocesses:
   ASCII whitespace only; a broken stdout pipe (4000 lines, 3 attempts) exiting
   0 with no `Exception ignored`; closed stdout (0 / 0 / 0 / 2 for parse, parse
   --help, --help, no command); closed stderr and `sys.stderr = None` dropping
-  the diagnostic while keeping exit 2 or 3 and never writing it to stdout.
+  the diagnostic while keeping exit 2 or 3 and never writing it to stdout; a
+  simulated full disk (ENOSPC, EFBIG and EDQUOT with plain `OSError`s, and each
+  also checked as a named-file error) exiting 1 with `cannot write output` on
+  stderr, while an `OSError` that names a file stays inside `internal error`;
+  and the `-f` stream opened lazily under `-X dev -W error::ResourceWarning`,
+  where a usage error after `-f FILE` (unknown option, `--jso`, `--json=maybe`,
+  `--file` without its argument) exits 2 with no `ResourceWarning`, no
+  `unclosed file` and no `Exception ignored`, while a repeated `-f` reads the
+  last file and closes it.
 - **Interpreter limits on huge integers** (`TestInterpreterLimits`, 4 tests):
   CPython 3.11+ refuses `int`/`str` conversion beyond
   `sys.get_int_max_str_digits()` (default 4300, but `PYTHONINTMAXSTRDIGITS=640`
@@ -416,7 +467,18 @@ macOS and Linux. They use temporary files only and leave no state behind.
   3.13.5 and Go 1.26.5. Live differential tests use whatever CPython runs the
   suite; Python's `repr` and `float` have been stable for binary64 since 3.1,
   and the frozen vectors guard against drift. `math.ulp`/`math.nextafter`
-  behaviour is checked against the frozen vectors, not only the live one.
+  behaviour is checked against the frozen vectors, not only the live one. The
+  exact-`Fraction` oracle needs no float implementation at all, so the parsing
+  results do not depend on which CPython version runs the suite.
+- **A single very long line is buffered whole.** `-f` reads line by line, so a
+  file of many lines is never held in memory as raw bytes, but one line is
+  decoded and parsed as one string. A multi-gigabyte line with no newline is
+  therefore bounded by available memory (and an exponent of millions of digits
+  costs time linear in its length, not less). No size cap is imposed; this is
+  a deliberate limit, not an error path.
+- **Rubric weights are not published.** The 30 / 30 / 20 / 20 breakdown in the
+  rubric map below is our own reading of the brief, not a claim about the
+  judges' scoring.
 - **Go oracle NaN payload.** Go returns `0x7ff8000000000001`.
 - **PLAN.md is the pre-kickoff plan** and has minor drift from the shipped
   code (it says `ulp_distance` is absolute, uses `--selftest`, and mentions
@@ -512,7 +574,7 @@ floatlens/
   cli.py           argparse CLI: parse, format, exact, bits, info, next, prev, ulp, sum, selftest
 tests/
   support.py       shared helpers (CPython oracle calls, random bit patterns)
-  test_parse.py    grammar, rounding boundaries, large/hostile literals, oracle differential
+  test_parse.py    grammar, rounding boundaries, large/hostile literals, CPython differential, exact-Fraction oracle
   test_format.py   shortest property, notation thresholds, CPython repr comparison
   test_bits.py     masks, struct agreement, classification, hex float round-trips
   test_exact.py    dyadic decomposition, exact expansion vs Fraction/Decimal
@@ -537,7 +599,7 @@ LICENSE            MIT
 | Criterion | Where to look |
 |---|---|
 | Functionality (30) | Nine CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
-| Discipline Mastery (30) | Correctness defined by IEEE 754; two independent oracles; 272 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
+| Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 282 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
 
