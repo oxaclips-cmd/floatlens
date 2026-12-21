@@ -261,6 +261,87 @@ class _Parser(argparse.ArgumentParser):
         return super()._parse_optional(arg_string)
 
 
+class _ValueParser(_Parser):
+    """Parser for a subcommand that takes ``values`` (``nargs="*"``) plus options.
+
+    argparse's own pattern matcher for ``nargs="*"`` cannot resume after an
+    option: it accepts ``parse 1 2 --json`` but rejects ``parse 1 --json 2``
+    with "unrecognized arguments: 2".  Here options and values may be given in
+    any order.  The tokens are first split into options and positional values
+    and handed to argparse as ``options -- values``, so every argparse rule and
+    error message is unchanged: unknown options are still "unrecognized
+    arguments", ``--json=maybe`` is still "ignored explicit argument", an
+    option that needs its argument (``-f``) still consumes the next token when
+    that token is not an option, and ``-f`` is still only opened later.
+
+    ``--`` keeps the usual meaning, independently of the Python version:
+    everything after it is a literal value, never an option, so
+    ``parse -- 1 --json`` rejects ``--json`` as a literal and ``parse --json --
+    1 2`` parses ``1`` and ``2``.
+    """
+
+    def parse_known_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        args = list(args)
+        if not any(a.dest == "values" and a.nargs == "*" for a in self._actions):
+            return super().parse_known_args(args, namespace)
+        options, positionals = self._split_value_args(args)
+        if not options:
+            # Nothing to reorder: let argparse handle a plain value list as-is.
+            return super().parse_known_args(args, namespace)
+        if positionals and positionals[0] == "--":
+            # The values already start with the end-of-options marker.
+            normalized = options + positionals
+        else:
+            normalized = options + (["--"] + positionals if positionals else [])
+        return super().parse_known_args(normalized, namespace)
+
+    def _split_value_args(self, args: list[str]) -> tuple[list[str], list[str]]:
+        options: list[str] = []
+        positionals: list[str] = []
+        i = 0
+        n = len(args)
+        while i < n:
+            tok = args[i]
+            if tok == "--":
+                # argparse drops the first '--', so pass it on with the values.
+                positionals.append("--")
+                positionals.extend(args[i + 1 :])
+                break
+            parsed = self._parse_optional(tok)
+            if parsed is None:
+                # Not an option (a literal, '-' or a negative value such as -1e-5).
+                positionals.append(tok)
+                i += 1
+                continue
+            # Python 3.11 returns one (action, option, sep, explicit) tuple;
+            # 3.12+ returns a list of such tuples.  allow_abbrev is off, so the
+            # first tuple decides.
+            action, _option_string, _sep, explicit_arg = parsed[0] if isinstance(parsed, list) else parsed
+            if action is None:
+                # Unknown option: keep it as an option so argparse reports it.
+                options.append(tok)
+                i += 1
+                continue
+            if (
+                explicit_arg is None
+                and action.nargs is None
+                and i + 1 < n
+                and self._parse_optional(args[i + 1]) is None
+            ):
+                # An option that requires an argument, followed by a value that
+                # is not an option (e.g. -f FILE, or a literal -1e-5): keep them
+                # together so the value is not mistaken for a positional.
+                options.append(tok)
+                options.append(args[i + 1])
+                i += 2
+                continue
+            options.append(tok)
+            i += 1
+        return options, positionals
+
+
 def _parse_bits_arg(text: str) -> int:
     """Accept 0x-prefixed 64-bit hex or a plain decimal integer in [0, 2**64).
 
@@ -486,7 +567,7 @@ def _add_file_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="floatlens", description="Exact IEEE 754 binary64 inspection: correctly rounded parsing, shortest formatting, exact values.")
-    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=_ValueParser)
 
     p = sub.add_parser("parse", help="decimal literal -> bits, hex float, shortest repr")
     p.add_argument("values", nargs="*", metavar="LITERAL")

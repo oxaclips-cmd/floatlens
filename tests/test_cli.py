@@ -537,5 +537,200 @@ class TestCompactErrorsAndEncoding(CliTestCase):
             os.unlink(path)
 
 
+class TestIntermixedOptions(CliTestCase):
+    """Options and values may be given in any order, and ``--`` ends the options.
+
+    argparse's own ``nargs="*"`` matcher accepts ``parse 1 2 --json`` but
+    rejects ``parse 1 --json 2``; the value subcommands accept both, on every
+    supported Python version, with the same error messages for bad usage.
+    """
+
+    def test_option_between_values(self):
+        p = run_cli("parse", "1", "--json", "2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        arr = json.loads(p.stdout)
+        self.assertEqual([r["input"] for r in arr], ["1", "2"])
+        self.assertEqual([r["bits"] for r in arr], ["0x3ff0000000000000", "0x4000000000000000"])
+
+        p = run_cli("parse", "1", "--json", "2", "3")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["bits"] for r in json.loads(p.stdout)], ["0x3ff0000000000000", "0x4000000000000000", "0x4008000000000000"])
+
+    def test_every_value_command_accepts_intermixed_options(self):
+        b1, b2 = "0x3ff0000000000000", "0x4000000000000000"
+
+        def load(*argv: str):
+            p = run_cli(*argv)
+            self.assertEqual(p.returncode, 0, f"{argv}: {p.stderr}")
+            self.assertEqual(p.stderr, "", argv)
+            self.assertEqual(len(p.stdout.splitlines()), 1, argv)
+            return json.loads(p.stdout)
+
+        arr = load("format", b1, "--json", b2)
+        self.assertEqual([r["bits"] for r in arr], [b1, b2])
+        self.assertEqual([r["shortest"] for r in arr], ["1.0", "2.0"])
+
+        arr = load("exact", "0.5", "--json", "-0.0")
+        self.assertEqual([r["input"] for r in arr], ["0.5", "-0.0"])
+        self.assertEqual([r["bits"] for r in arr], ["0x3fe0000000000000", "0x8000000000000000"])
+
+        arr = load("bits", "1.0", "--json", "-0.0")
+        self.assertEqual([r["bits"] for r in arr], ["0x3ff0000000000000", "0x8000000000000000"])
+        self.assertEqual([r["class"] for r in arr], ["normal", "zero"])
+
+        arr = load("info", "1.0", "--json", "2.0")
+        self.assertEqual([r["bits"] for r in arr], [b1, b2])
+        self.assertEqual([r["shortest"] for r in arr], ["1.0", "2.0"])
+
+        arr = load("next", "1.0", "--json", "2.0")
+        self.assertEqual([r["result_bits"] for r in arr], ["0x3ff0000000000001", "0x4000000000000001"])
+        self.assertEqual([r["result"] for r in arr], ["1.0000000000000002", "2.0000000000000004"])
+
+        arr = load("prev", "1.0", "--json", "2.0")
+        self.assertEqual([r["result_bits"] for r in arr], ["0x3fefffffffffffff", "0x3fffffffffffffff"])
+        self.assertEqual([r["result"] for r in arr], ["0.9999999999999999", "1.9999999999999998"])
+
+        obj = load("ulp", "1.0", "--json", "1.5")
+        self.assertEqual(obj["a"], "1.0")
+        self.assertEqual(obj["b"], "1.5")
+        self.assertEqual(obj["ulp_distance"], 1 << 51)
+
+        obj = load("sum", "0.1", "--json", "0.2")
+        self.assertEqual(obj["rounded"], "0.30000000000000004")
+        self.assertEqual(obj["rounded_bits"], "0x3fd3333333333334")
+        self.assertEqual(obj["inputs"], ["0.1", "0.2"])
+
+    def test_value_flags_work_after_values(self):
+        a, b = "0x3ff0000000000000", "0x4000000000000000"
+        p = run_cli("exact", "--bits", a, "--json", b)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["exact"] for r in json.loads(p.stdout)], ["1.0", "2.0"])
+        self.assertEqual([r["input"] for r in json.loads(p.stdout)], [a, b])
+
+        p = run_cli("bits", a, "--as-bits", "--json", b)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        arr = json.loads(p.stdout)
+        self.assertEqual([r["bits"] for r in arr], [a, b])
+        self.assertEqual([r["class"] for r in arr], ["normal", "normal"])
+
+        p = run_cli("sum", "--raw", a, "--json", b)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["rounded"], "3.0")
+        self.assertEqual(obj["inputs"], ["1.0", "2.0"])
+
+    def test_negative_literals_on_both_sides_of_an_option(self):
+        p = run_cli("parse", "-1e-5", "--json", "2", "-nan")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        arr = json.loads(p.stdout)
+        self.assertEqual([r["bits"] for r in arr], ["0xbee4f8b588e368f1", "0x4000000000000000", "0xfff8000000000000"])
+        self.assertEqual([r["input"] for r in arr], ["-1e-5", "2", "-nan"])
+
+        p = run_cli("sum", "0.1", "-0.2", "--json", "-1e-5")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["rounded"], "-0.10001")
+        self.assertEqual(len(obj["inputs"]), 3)
+
+    def test_file_option_and_values_in_any_order(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="\n") as f:
+            f.write("2.5\n")
+            path = f.name
+        try:
+            p = run_cli("parse", "1", "--json", "-f", path, "3")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "3", "2.5"])
+            p = run_cli("parse", "-f", path, "1", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "2.5"])
+            p = run_cli("parse", "--json", "-f", path)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout)["input"], "2.5")
+        finally:
+            os.unlink(path)
+
+    def test_stdin_file_option_after_values(self):
+        p = run_cli("parse", "1", "-f", "-", "--json", "3", stdin="2.5\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "3", "2.5"])
+
+    def test_usage_errors_are_unchanged(self):
+        # A bad option after values is still an error, never a literal.
+        for argv in (
+            ("parse", "1", "--bogus", "2"),
+            ("parse", "1", "--jso", "2"),
+            ("parse", "1", "-x", "2"),
+            ("parse", "1", "--json=maybe"),
+            ("parse", "1", "-f"),
+            ("parse", "-f", "--json", "1"),
+            ("parse", "1", "-hf", "2"),
+            ("parse", "--json", "--bits", "1"),
+            ("selftest", "--json", "extra"),
+        ):
+            p = run_cli(*argv)
+            self.assertEqual(p.returncode, 2, argv)
+            self.assertEqual(p.stdout, "", argv)
+            self.assertIn("floatlens: usage error:", p.stderr, argv)
+            self.assertNoTraceback(p)
+
+    def test_double_dash_makes_everything_after_it_a_literal(self):
+        p = run_cli("parse", "--", "1", "--json")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, "")
+        self.assertIn("rejected input: not a decimal literal: '--json'", p.stderr)
+        self.assertNoTraceback(p)
+
+        p = run_cli("parse", "--json", "--", "1", "-2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "-2"])
+
+        p = run_cli("parse", "1", "--", "-2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(p.stdout.splitlines()), 2)
+        self.assertIn("1  ->  0x3ff0000000000000", p.stdout)
+        self.assertIn("-2  ->  0xc000000000000000", p.stdout)
+
+        # A flag-looking literal after -- is parsed as a value of the type in force.
+        p = run_cli("exact", "--bits", "--", "--bits", "0x3ff0000000000000")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a bit pattern: '--bits'", p.stderr)
+        p = run_cli("parse", "--json", "--", "--", "1")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a decimal literal: '--'", p.stderr)
+
+    def test_double_dash_with_no_values_is_a_usage_error(self):
+        p = run_cli("parse", "--json", "--")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("needs at least one literal", p.stderr)
+        self.assertNoTraceback(p)
+        p = run_cli("parse", "--")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("needs at least one literal", p.stderr)
+        self.assertNoTraceback(p)
+        p = run_cli("parse", "--", "--json")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a decimal literal: '--json'", p.stderr)
+        self.assertNoTraceback(p)
+
+    def test_options_do_not_emit_python_warnings(self):
+        # The reordering avoids argparse's parse_intermixed_args, which warns on
+        # Python 3.11; run with -W error to prove the new path is quiet.
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        for argv in (("parse", "1", "--json", "2"), ("parse", "--", "1", "--json"), ("parse", "--json", "--", "1", "2")):
+            p = subprocess.run(
+                [sys.executable, "-X", "dev", "-W", "error", "-m", "floatlens", *argv],
+                cwd=ROOT,
+                input="",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=60,
+            )
+            self.assertEqual(p.returncode, 0 if argv != ("parse", "--", "1", "--json") else 2, argv)
+            self.assertNotIn("Warning", p.stderr, argv)
+
+
 if __name__ == "__main__":
     unittest.main()
