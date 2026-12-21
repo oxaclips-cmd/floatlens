@@ -698,6 +698,54 @@ class TestIntermixedOptions(CliTestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("not a decimal literal: '--'", p.stderr)
 
+    def test_double_dash_after_a_value_is_a_plain_separator(self):
+        # '--' mid-list ends the options, exactly as it does when no option is
+        # present; a second '--' after it is then an ordinary literal.
+        p = run_cli("parse", "--json", "1", "--", "2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "2"])
+        self.assertEqual([r["bits"] for r in json.loads(p.stdout)], ["0x3ff0000000000000", "0x4000000000000000"])
+
+        p = run_cli("sum", "0.1", "--json", "0.2", "--", "0.3")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        obj = json.loads(p.stdout)
+        self.assertEqual(obj["inputs"], ["0.1", "0.2", "0.3"])
+        self.assertEqual(obj["rounded"], "0.6")
+        self.assertEqual(obj["rounded_bits"], "0x3fe3333333333333")
+
+        p = run_cli("parse", "--json", "1", "--", "-2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "-2"])
+
+        p = run_cli("parse", "--json", "1", "--", "--", "2")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a decimal literal: '--'", p.stderr)
+        self.assertNoTraceback(p)
+
+        p = run_cli("parse", "--json", "1", "--")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["input"], "1")
+
+        p = run_cli("parse", "--json", "--", "-f", "x")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a decimal literal: '-f'", p.stderr)
+        self.assertNoTraceback(p)
+
+        p = run_cli("parse", "--json", "-f", "--", "1")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("expected one argument", p.stderr)
+        self.assertNoTraceback(p)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="\n") as f:
+            f.write("2.5\n")
+            path = f.name
+        try:
+            p = run_cli("parse", "--json", "-f", path, "--", "1")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual([r["input"] for r in json.loads(p.stdout)], ["1", "2.5"])
+        finally:
+            os.unlink(path)
+
     def test_double_dash_with_no_values_is_a_usage_error(self):
         p = run_cli("parse", "--json", "--")
         self.assertEqual(p.returncode, 2)

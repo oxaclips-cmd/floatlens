@@ -277,7 +277,9 @@ class _ValueParser(_Parser):
     ``--`` keeps the usual meaning, independently of the Python version:
     everything after it is a literal value, never an option, so
     ``parse -- 1 --json`` rejects ``--json`` as a literal and ``parse --json --
-    1 2`` parses ``1`` and ``2``.
+    1 2`` parses ``1`` and ``2``.  The marker may also come after values:
+    ``parse --json 1 -- 2`` parses both values, and a second ``--`` after it is
+    an ordinary literal.
     """
 
     def parse_known_args(self, args=None, namespace=None):
@@ -305,8 +307,12 @@ class _ValueParser(_Parser):
         while i < n:
             tok = args[i]
             if tok == "--":
-                # argparse drops the first '--', so pass it on with the values.
-                positionals.append("--")
+                # Everything after '--' is a literal value.  argparse drops the
+                # first '--' it sees, so the marker is only passed on when the
+                # values start with it; after an earlier value it is just the
+                # separator it is natively, and a later '--' stays a literal.
+                if not positionals:
+                    positionals.append("--")
                 positionals.extend(args[i + 1 :])
                 break
             parsed = self._parse_optional(tok)

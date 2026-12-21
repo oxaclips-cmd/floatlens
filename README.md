@@ -140,7 +140,9 @@ Options and values may be given in any order, so `parse 1 --json 2` parses both
 `1` and `2` (the JSON output is a list) and `-f FILE` works before, between or
 after values. `--` ends the option list: everything after it is a literal value,
 never an option, so `parse -- 1 --json` rejects `--json` as a literal (exit 2)
-and `parse --json -- 1 -2` parses `1` and `-2`. Unknown or misspelled options
+and `parse --json -- 1 -2` parses `1` and `-2`. It may also come after values
+(`parse --json 1 -- 2` parses both; a second `--` is then an ordinary literal).
+Unknown or misspelled options
 (`--bogus`, `--jso`), options that do not belong to the command (`parse --raw`),
 and an option missing its argument (`-f` at the end) are still usage errors
 (exit 2), wherever they appear.
@@ -199,7 +201,7 @@ Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
 ```
-ran 283 tests in 56.9s: 283 passed, 0 failed, 0 errors, 0 skipped
+ran 294 tests in 68.7s: 294 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -369,7 +371,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 | bit-pattern arguments: ASCII whitespace only, unicode whitespace rejected | `test_hostile.TestCliStreams.test_bit_pattern_arguments_accept_only_ascii_whitespace`; `test_cli.TestStrictBitPatterns.*` (6 tests) |
 | `-f` on a missing file, a directory, or unreadable | `test_hostile.TestCliStreams.test_missing_and_unreadable_files_are_usage_errors`; `test_hostile.TestHostileCli.test_file_that_is_a_directory_exits_2`, `.test_file_missing_exits_2` |
 | option names matched exactly; truncated options like `--jso`, `--as-bit`, `--ra`, `--allow` are usage errors | `test_hostile.TestHostileCli.test_truncated_options_are_usage_errors_not_abbreviations` |
-| options and values interleaved in any order; `--` makes everything after it a literal; unknown or misplaced options still exit 2 | `test_cli.TestIntermixedOptions.*` (10 tests, run on Python 3.11, 3.12 and 3.13) |
+| options and values interleaved in any order; `--` makes everything after it a literal; unknown or misplaced options still exit 2 | `test_cli.TestIntermixedOptions.*` (11 tests, run on Python 3.11, 3.12 and 3.13) |
 | `-f` opened lazily: a usage error never opens the file or leaks the stream; a failing close() after a successful read is swallowed | `test_hostile.TestCliStreams.test_file_option_is_never_left_open_by_a_usage_error`, `.test_failing_close_of_the_input_file_does_not_fail_the_command` |
 | full output device (ENOSPC, EFBIG, EDQUOT) exits 1 with one `cannot write output` line | `test_hostile.TestCliStreams.test_disk_full_on_stdout_exits_1_without_losing_the_diagnostic` |
 | huge exponents, O(len) time | `test_hostile.TestHugeInputs.test_huge_exponents`; `test_parse.TestLargeAndHostileLiterals.test_huge_exponents_are_cheap_and_correct`, `.test_overlong_significant_with_huge_exponent` |
