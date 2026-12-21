@@ -488,6 +488,53 @@ def exact_rounded_bits(sign_bit: int, magnitude: Fraction) -> int:
     return sign_bit | (1 << 52)
 
 
+#: The sticky tail in ``decimal_parse`` relies on this bound: every binary64
+#: rounding midpoint has at most this many significant decimal digits.
+_MIDPOINT_DIGIT_BOUND = 768
+
+
+def _pair_midpoint_units(k: int) -> tuple[int, int]:
+    """Exact midpoint of the finite patterns ``k`` and ``k + 1`` as ``(u, p)``.
+
+    Returns the odd integer ``u`` and exponent ``p`` with
+    ``midpoint == u * 2**p``.  Adjacent finite patterns are either in the
+    same exponent class (the significands add) or straddle a power of two,
+    where the next pattern has the larger exponent and the smaller one is
+    the all-ones significand; after scaling to the smaller exponent one
+    significand is even and the other odd, so ``u`` is odd.
+    """
+    biased = (k >> 52) & 0x7FF
+    frac = k & ((1 << 52) - 1)
+    m, e2 = (frac, -1074) if biased == 0 else ((1 << 52) | frac, biased - 1075)
+    biased2 = ((k + 1) >> 52) & 0x7FF
+    frac2 = (k + 1) & ((1 << 52) - 1)
+    m2, e2b = (frac2, -1074) if biased2 == 0 else ((1 << 52) | frac2, biased2 - 1075)
+    if e2b == e2:
+        u = m + m2
+    elif e2b == e2 + 1:
+        u = m + (m2 << 1)
+    else:
+        raise AssertionError((k, e2, e2b))
+    if u % 2 == 0:
+        raise AssertionError(("midpoint significand is not odd", k))
+    return u, e2 - 1
+
+
+def _pair_midpoint_text(k: int) -> tuple[str, int]:
+    """Exact decimal spelling ``<mantissa>e<exp>`` of the midpoint of ``k`` and ``k + 1``.
+
+    Returns the text and its number of significant digits.  The spelling is
+    the integer ``u * 2**p`` written out: ``u << p`` for ``p >= 0`` and
+    ``(u * 5**-p) e p`` for ``p < 0``.
+    """
+    u, p = _pair_midpoint_units(k)
+    if p >= 0:
+        text = big_str(u << p) + "e0"
+    else:
+        text = big_str(u * 5 ** (-p)) + f"e{p}"
+    return text, len(text.partition("e")[0].rstrip("0"))
+
+
 def _midpoint_text(bits_value: int) -> str:
     """Exact decimal spelling of the midpoint between ``bits_value`` and the next float up.
 
@@ -795,6 +842,80 @@ class TestExactRationalOracle(unittest.TestCase):
         for text in literals:
             with self.subTest(text=text[:40]):
                 self.assertOracle(text)
+
+
+class TestMidpointDigitBound(unittest.TestCase):
+    """The 768-digit bound every binary64 rounding midpoint obeys."""
+
+    def test_every_midpoint_fits_in_the_sticky_tail_budget(self):
+        """Every binary64 rounding midpoint has at most 768 significant decimal digits.
+
+        This is the bound the 800-digit sticky tail depends on (README, "Main
+        decisions"): if a midpoint could need more than 800 significant digits,
+        collapsing a longer literal's tail to "kept.1" could move it across that
+        midpoint.  The test checks the bound three ways and pins the maximum.
+
+        1. Structural.  The midpoint of finite patterns k and k + 1 is
+           ``u * 2**p`` with u odd, 1 <= u <= 2**54 - 1, -1075 <= p <= 970.
+           For p < 0 it equals ``u * 5**(-p) / 10**(-p)`` and u * 5**(-p) is
+           odd, so its significant decimal digit count is the digit count of
+           u * 5**(-p), which is monotone in u and in -p.  For p >= 0 it is
+           u * 2**p, at most (2**54 - 1) * 2**970 < 10**309.  The largest odd
+           u, 2**54 - 1, checked in every one of the 2,046 exponent classes
+           (e2 = -1074 .. 971), therefore bounds every possible midpoint, and
+           the largest count is found at e2 = -1074 (p = -1075).
+        2. The maximum is achieved.  Three boundary midpoints reach 768 digits:
+           the last subnormal pair, k = 2**52 - 2 (u = 2**53 - 3); the largest
+           subnormal with the smallest normal, k = 2**52 - 1,
+           ``(2**53 - 1) * 2**-1075``; and the last value below 2**-1021 with
+           2**-1021 itself, k = 2**53 - 1, ``(2**54 - 1) * 2**-1075``.  Each
+           exact midpoint literal must tie to even.
+        3. Random.  20,000 random adjacent pairs across subnormals, small
+           normals, normals and the whole finite range: none exceeds 768, and
+           the exact midpoint literal ties to even every time.
+        """
+        # 1. Structural: the largest odd significand in every exponent class.
+        largest_u = (1 << 54) - 1
+        worst = 0
+        for e2 in range(-1074, 972):
+            p = e2 - 1
+            n = largest_u << p if p >= 0 else largest_u * 5 ** (-p)
+            count = len(big_str(n).rstrip("0"))
+            self.assertLessEqual(count, _MIDPOINT_DIGIT_BOUND, f"e2={e2}")
+            worst = max(worst, count)
+        self.assertEqual(worst, _MIDPOINT_DIGIT_BOUND)
+
+        # 2. The maximum is achieved.  k = 2**52 - 2: the last subnormal pair
+        #    (u = 2**53 - 3); k = 2**52 - 1: the largest subnormal with the
+        #    smallest normal (u = 2**53 - 1); k = 2**53 - 1: the last value
+        #    below 2**-1021 with 2**-1021 itself (u = 2**54 - 1).  All three
+        #    midpoints have 768 significant digits and tie to even.
+        for k in ((1 << 52) - 2, (1 << 52) - 1, (1 << 53) - 1):
+            text, count = _pair_midpoint_text(k)
+            self.assertEqual(count, _MIDPOINT_DIGIT_BOUND, f"k={k:#x}")
+            self.assertEqual(bits(text), k if k % 2 == 0 else k + 1, f"k={k:#x}")
+
+        # 3. Random adjacent pairs, exact literal, ties-to-even.
+        rng = random.Random(0x31C8A7)
+        worst_random = 0
+        for i in range(20000):
+            kind = rng.randrange(4)
+            if kind == 0:
+                k = rng.randint(1, (1 << 52) - 1)                  # subnormal grid
+            elif kind == 1:
+                k = rng.randint(1 << 52, (1 << 53) - 1)            # 2**-1022 .. 2**-1021
+            elif kind == 2:
+                k = rng.randint(1 << 52, _MAX_FINITE_BITS - 1)     # any finite range
+            else:
+                while True:
+                    k = rng.getrandbits(63)                        # unsigned finite pattern
+                    if k < _MAX_FINITE_BITS:
+                        break
+            text, count = _pair_midpoint_text(k)
+            self.assertLessEqual(count, _MIDPOINT_DIGIT_BOUND, f"case {i}: k={k:#x}")
+            worst_random = max(worst_random, count)
+            self.assertEqual(bits(text), k if k % 2 == 0 else k + 1, f"case {i}: k={k:#x}")
+        self.assertEqual(worst_random, _MIDPOINT_DIGIT_BOUND)
 
 
 if __name__ == "__main__":

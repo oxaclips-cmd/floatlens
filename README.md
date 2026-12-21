@@ -27,7 +27,9 @@ naive == rounded: False
 session (every line is captured output from the commands shown): the `selftest`
 checks, parsing through the overflow midpoint, `exact 0.1`, the ULP neighbours,
 `sum 0.1 0.2 0.3`, the JSON `info` breakdown, the two non-zero error exits, and
-two keyword-filtered test runs. It is a convenience only — the README and the
+two keyword-filtered test runs. It was recorded when the suite had 294 tests;
+the closing note in the recording says so, and the full suite shown in truncated
+form runs in the background. It is a convenience only — the README and the
 one command below are the primary way to see the project.
 
 ## What it does
@@ -194,14 +196,17 @@ names are matched exactly (`--jso` is not accepted as `--json`).
 python run_tests.py
 ```
 
-This is the whole suite: 294 tests, standard-library `unittest`, deterministic
-(fixed seeds), no network, no Go, no third-party packages, about a minute on
-the machine above. It runs from a fresh clone and from any working directory.
+This is the whole suite: 295 tests, standard-library `unittest`, deterministic
+(fixed seeds), no network, no Go, no third-party packages, about a minute and a
+half on the machine above. It runs from a fresh clone and from any working directory.
 Options: `-v` (every test id), `-q` (dots only), `-k KEYWORD` (tests whose id
 contains KEYWORD), `-f` (stop at first failure), `--list` (ids only).
 
+The suite runs in about a minute and a half; the last complete run before
+submission reported:
+
 ```
-ran 294 tests in 68.7s: 294 passed, 0 failed, 0 errors, 0 skipped
+ran 295 tests in 79.6s: 295 passed, 0 failed, 0 errors, 0 skipped
 ```
 
 ### What the suite checks, and against what
@@ -379,6 +384,7 @@ the full list, or `python run_tests.py -k <word>` for one area.
 | subnormals `5e-324`, `1e-323`, `1e-324` | `test_parse.TestRoundingBoundaries.test_subnormal_grid_ties`; `test_format.TestShortestProperty.test_subnormals_match_cpython_repr`; `test_format.TestKnownValues.test_notable_boundaries`; `test_bits.TestHexFloat.test_known_spellings` |
 | underflow tie at `2^-1075` (both sides) | `test_hostile.TestAmbiguousLiterals.test_underflow_tie_exact`, `.test_table`; `test_parse.TestRoundingBoundaries.test_underflow_boundary` |
 | overflow tie at `2^1024 − 2^970` (both sides) | `test_hostile.TestAmbiguousLiterals.test_overflow_tie_exact`, `.test_table`; `test_parse.TestRoundingBoundaries.test_overflow_boundary`; `test_exactsum.TestKnownSums.test_overflow_tie_rounds_to_inf`, `.test_overflow_just_below_midpoint_stays_finite` |
+| midpoint digit bound behind the 800-digit sticky tail (≤ 768 significant digits) | `test_parse.TestMidpointDigitBound.test_every_midpoint_fits_in_the_sticky_tail_budget` |
 | midpoint ties-to-even (`9007199254740993`, `9007199254740995`, `1 + 2^-53`) | `test_parse.TestRoundingBoundaries.test_midpoint_ties_to_even_integers`, `.test_midpoint_at_one_plus_half_ulp`; `test_hostile.TestAmbiguousLiterals.test_half_way_at_power_of_two_boundaries`, `.test_table`; `test_parse.TestOracleDifferential.test_midpoints_between_random_neighbours`, `.test_adjacent_to_midpoints`; `test_parse.TestExactRationalOracle.test_exact_midpoints_and_their_neighbours`, `.test_subnormal_midpoints`, `.test_long_literals_use_the_sticky_tail_correctly` |
 | `-0`, `-0.0`, `+0` | `test_parse.TestBasicValues.test_zero_and_signed_zero`; `test_format.TestSpecialValues.test_zero`; `test_ulp.TestNextPrev.test_known_steps`; `test_hostile.TestHostileApiInputs.test_prev_next_walk_across_zero`; `test_exactsum.TestKnownSums.test_signed_zero_inputs_give_positive_zero`, `test_exactsum.TestAsDictAndApi.test_zero_sum_with_all_negative_zero_inputs` |
 | `nan`, `-nan`, `inf`, `-infinity`, `infinity` | `test_parse.TestBasicValues.test_specials`; `test_format.TestSpecialValues.test_infinities`, `.test_nan_payload_and_sign_are_not_rendered`; `test_bits.TestDecode.test_decode_inf_and_nan`; `test_hostile.TestHostileApiInputs.test_non_finite_operations_raise_not_finite`; `test_hostile.TestHostileCli.test_non_finite_operations_exit_3`, `.test_exact_of_non_finite_prints_its_name`; `test_cli.TestNextPrevUlpCommands.test_nan_without_dash_parses_as_literal` |
@@ -468,7 +474,7 @@ macOS and Linux. They use temporary files only and leave no state behind.
   decisions IEEE 754 defines as correctly rounded.
 - **Performance is not the goal.** Big-integer algorithms are used throughout;
   huge literals are handled in O(len) time, but no attempt is made to match
-  hardware strtod speed. The full suite takes about a minute.
+  hardware strtod speed. The full suite takes about a minute and a half.
 - **Lowered interpreter digit limits are handled, not tested exhaustively.**
   The suite proves the CLI, library and test helpers are unaffected by
   `PYTHONINTMAXSTRDIGITS=640` / `-X int_max_str_digits=640` (the lowest value
@@ -531,10 +537,15 @@ patterns, which CPython's value model hides.
 - **Sticky tail at 800 significant digits.** Every binary64 rounding midpoint
   in decimal, stripped of trailing zeros, has at most 768 significant digits.
   Keeping 800 digits and replacing the rest by a single non-zero "sticky" digit
-  therefore cannot move a literal across a midpoint. Proven in the
-  `decimal_parse.py` docstring, verified by a 20,000-pair random adjacent-pair
-  sample that found a maximum of 768 midpoint digits, and pinned by tests at
-  100,000 digits.
+  therefore cannot move a literal across a midpoint. The argument is at the
+  `MAX_SIGNIFICANT_DIGITS` definition in `decimal_parse.py` and at the top of
+  `test_parse.TestMidpointDigitBound.test_every_midpoint_fits_in_the_sticky_tail_budget`,
+  which pins the bound three ways: the largest odd significand (`2^54 − 1`) in
+  every one of the 2,046 exponent classes; the three boundary midpoints that
+  actually reach 768 digits (the last subnormal pair, the largest-subnormal /
+  smallest-normal tie, and the last value below `2^-1021` with `2^-1021`); and
+  20,000 random adjacent pairs, each checked to tie to even. Tests at 100,000
+  digits then exercise the sticky tail itself.
 - **Exact sum as an integer.** Every binary64 is an integer multiple of
   `2^-1074`, so `exact_sum` counts those units in a Python `int` and rounds
   once. That is why the exact sum of 50,000 values is fast and exact, and why
@@ -587,7 +598,7 @@ floatlens/
   cli.py           argparse CLI: parse, format, exact, bits, info, next, prev, ulp, sum, selftest
 tests/
   support.py       shared helpers (CPython oracle calls, random bit patterns)
-  test_parse.py    grammar, rounding boundaries, large/hostile literals, CPython differential, exact-Fraction oracle
+  test_parse.py    grammar, rounding boundaries, large/hostile literals, CPython differential, exact-Fraction oracle, midpoint digit bound
   test_format.py   shortest property, notation thresholds, CPython repr comparison
   test_bits.py     masks, struct agreement, classification, hex float round-trips
   test_exact.py    dyadic decomposition, exact expansion vs Fraction/Decimal
@@ -612,7 +623,7 @@ LICENSE            MIT
 | Criterion | Where to look |
 |---|---|
 | Functionality (30) | Ten CLI subcommands with human and JSON output, `--bits`/`--raw`/`-f -`, exit codes, `selftest`, importable library API |
-| Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 294 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
+| Discipline Mastery (30) | Correctness defined by IEEE 754; two frozen oracles (CPython, Go) plus an exact-`Fraction` reference; 295 tests including hostile-input and stream suites, mutation fuzz, property tests; named edge-case table; honest limits and divergence table; frozen vectors |
 | Code Quality (20) | Pure functions over `int`; one algorithm per module; stdlib only; typed and documented; one shared rounding engine; no tracebacks on any input |
 | Innovation (20) | Hand-built Dragon4 and midpoint rounding, verified against CPython and Go; exact summation that shows *why* `0.1 + 0.2 ≠ 0.3`; sticky-tail 800-digit shortcut for 100,000-digit input |
 

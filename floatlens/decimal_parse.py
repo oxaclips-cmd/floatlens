@@ -26,12 +26,18 @@ from .bits import POS_INF, QNAN, SIGN_MASK, float_of
 from .rounding import round_ratio_to_bits
 
 #: Significant digits kept before the remaining digits are collapsed to a
-#: sticky tail.  Every binary64 rounding midpoint (an odd multiple of a power
-#: of two, written in decimal and stripped of trailing zeros) has at most 768
-#: significant decimal digits.  A literal with more than 800 significant
-#: digits therefore cannot sit on a midpoint, and replacing its tail by a
-#: single non-zero digit in the last kept place cannot move it across a
-#: midpoint (see ``parse_bits``).
+#: sticky tail.  Every binary64 rounding midpoint is an odd multiple of a
+#: power of two: u * 2**p with u odd, 1 <= u <= 2**54 - 1, -1075 <= p <= 970
+#: (-1075 is the subnormal grid, 970 the overflow midpoint).  For p < 0 the
+#: value is u * 5**(-p) / 10**(-p), and u * 5**(-p) is odd, so the number of
+#: significant decimal digits is the digit count of u * 5**(-p) -- monotone
+#: in both u and -p.  The maximum is therefore at u = 2**54 - 1, p = -1075:
+#: (2**54 - 1) * 5**1075 has exactly 768 digits.  (For p >= 0 the value is at
+#: most (2**54 - 1) * 2**970 < 10**309, at most 309 digits.)  A literal with
+#: more than 800 significant digits therefore cannot sit on a midpoint, and
+#: replacing its tail by a single non-zero digit in the last kept place cannot
+#: move it across a midpoint (see ``parse_bits``).  The bound is pinned by
+#: ``test_parse.TestMidpointDigitBound.test_every_midpoint_fits_in_the_sticky_tail_budget``.
 MAX_SIGNIFICANT_DIGITS = 800
 
 # Exponents beyond this magnitude are saturated: 10**1e12 is far outside the
