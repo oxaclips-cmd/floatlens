@@ -23,14 +23,15 @@ naive == rounded: False
 
 ### One way to see it
 
-[`docs/demo.mp4`](docs/demo.mp4) is a 75-second terminal recording of a real
-session (every line is captured output from the commands shown): the `selftest`
-checks, parsing through the overflow midpoint, `exact 0.1`, the ULP neighbours,
-`sum 0.1 0.2 0.3`, the JSON `info` breakdown, the two non-zero error exits, and
-two keyword-filtered test runs. It was recorded when the suite had 294 tests;
-the closing note in the recording says so, and the full suite shown in truncated
-form runs in the background. It is a convenience only — the README and the
-one command below are the primary way to see the project.
+[`docs/demo.mp4`](docs/demo.mp4) is an 80-second terminal recording of a real
+session (every command is run for real and every line is its captured output):
+a title card, then `selftest` with the long exact expansions wrapped in full,
+every subcommand in turn (`--help`, `parse` through the overflow midpoint,
+`format`, `exact`, `bits`, `next`, `ulp`, `sum`, `info`), the two non-zero error
+exits, and three test runs (`-k selftest`, `-k TestKnownSums`, and the full
+suite, which is shown truncated because it takes about 80 seconds). It is a
+convenience only — the README and the one command below are the primary way to
+see the project.
 
 ## What it does
 
@@ -612,7 +613,7 @@ tools/
   gen_vectors.py   development-only generator for tests/vectors/ (needs Go for the Go half)
 run_tests.py       the one-command single entry point for the whole suite
 docs/
-  demo.mp4         75-second terminal recording of a real session
+  demo.mp4         80-second terminal recording of a real session (295-test suite)
   demo-poster.png  poster frame of the recording
 PLAN.md            pre-kickoff plan (minor drift; README is authoritative)
 LICENSE            MIT
