@@ -88,8 +88,7 @@ class TestKnownSums(unittest.TestCase):
         # 1 + 2**-53 is exactly a midpoint between 1.0 and 1 + 2**-52; ties-to-even -> 1.0.
         s = exact_sum([1.0, 2.0 ** -53])
         self.assertEqual(s.rounded, 1.0)
-        # The next float up has an odd mantissa, so the tie goes to the even one above it?
-        # Actually 1.0 + 2**-52 has mantissa ...0001 (odd) and 1.0 is even: tie goes down.
+        # The next float up has an odd mantissa (…0001), so the tie goes down to the even one.
         s2 = exact_sum([1.0, 2.0 ** -52, 2.0 ** -53])
         self.assertEqual(s2.rounded, 1.0 + 2.0 ** -51)  # 1 + 3*2**-53 is a tie between +1 and +2 ulps -> +2 (even)
         self.assertEqual(s2.exact, "1.00000000000000033306690738754696212708950042724609375")
